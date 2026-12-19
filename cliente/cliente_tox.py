@@ -2,7 +2,28 @@
 # -*- coding: utf-8 -*-
 """
 cliente_tox.py - RRFS Servidores - Cliente de Acesso Remoto via Tox
-v3.5 - compatível com modulos/tox_remoto.py v3.3
+v4.1 - compatível com servidor v4.1
+
+v4.1: * 2ª camada de criptografia ponta a ponta (cripto_l2.py): X25519 +
+        ChaCha20-Poly1305 + PSK, por cima do Tox. O login agora usa o
+        "ID RRFS" (204 caracteres) que o instalador do servidor mostra.
+      * Janela nativa (pywebview: funciona em Xorg e Wayland); o
+        navegador só abre para os serviços liberados (botão "Abrir").
+      * Gerenciador de arquivos do servidor (upload/download de arquivos
+        e pastas, cache de listagem), serviços do Debian, logs, nome do
+        servidor.
+      * Farol de LAN: sem internet, o cliente acha o servidor na rede
+        local (UDP 33540) e conecta direto.
+v4.0 - compatível com servidor v4.0 (sem painel web no servidor)
+
+v4.0: TODA a administração do servidor está neste cliente (/admin):
+  firewall, serviços Tox, rede/Wi-Fi, proteção física (USB/teclado/
+  mouse/vídeo), antivírus, AppArmor, clientes autorizados, atualizações,
+  importar/exportar. Comunicação por RPC + EVENTOS: o servidor só envia
+  quando algo MUDA e, ao reconectar, o cliente manda os hashes que já
+  tem ('sync') e recebe apenas o que mudou. Acabou o polling de 5 s.
+  O /admin só abre com o token local (ícone da bandeja / arquivo
+  abrir_admin.url) — evita que outro programa/site local use o painel.
 
 v3.5.1: CORRIGIDO login do Cockpit (cookie SameSite=Strict não era
   enviado após o login -> voltava à tela de login). Agora o proxy
@@ -64,6 +85,52 @@ import subprocess
 import urllib.request
 from datetime import datetime
 
+def _janela_e_sair():
+    """Processo separado só com a janela (pywebview). Não inicia o Tox."""
+    base = os.path.dirname(os.path.abspath(__file__))
+    try:
+        with open(os.path.join(base, "dados_tox_cliente", "token_admin"),
+                  "r", encoding="utf-8") as f:
+            token = f.read().strip()
+    except OSError:
+        sys.exit("Inicie o cliente primeiro (token não encontrado).")
+    # identidade da janela: o KDE/GNOME (Xorg e Wayland) casam o ícone da
+    # barra de tarefas pelo nome do app (app_id / WM_CLASS) -> arquivo
+    # .desktop. Definimos o mesmo nome em GTK e Qt.
+    nome_app = "rrfs-cliente"
+    sys.argv[0] = nome_app
+    os.environ.setdefault("RESOURCE_NAME", nome_app)
+    try:
+        import gi
+        gi.require_version("GLib", "2.0")
+        from gi.repository import GLib
+        GLib.set_prgname(nome_app)
+        GLib.set_application_name("RRFS Servidores")
+    except Exception:
+        pass
+    icone = os.path.join(base, "static", "logo.png")
+    import webview
+    webview.create_window(
+        "RRFS Servidores", f"http://127.0.0.1:2100/admin?t={token}",
+        width=1320, height=860, min_size=(960, 600))
+    try:
+        webview.start(icon=icone if os.path.exists(icone) else None)
+    except TypeError:                      # pywebview antigo sem 'icon'
+        webview.start()
+    sys.exit(0)
+
+
+if __name__ == "__main__" and "--janela" in sys.argv:
+    _janela_e_sair()
+
+import hashlib
+import zlib
+import tarfile
+import shutil
+from concurrent.futures import ThreadPoolExecutor
+
+from cripto_l2 import (CamadaL2, gerar_chave_cliente, separar_id_rrfs)
+
 from flask import (Flask, request, Response, jsonify, redirect,
                     url_for, stream_with_context)
 
@@ -72,21 +139,6 @@ try:
     _TEM_WEBSOCKET = True
 except Exception:
     _TEM_WEBSOCKET = False
-
-# Bandeja: no KDE Plasma (principalmente Wayland) o backend correto é o
-# AppIndicator/StatusNotifier. O backend "xorg" (XEmbed) só funciona em X11 e
-# costuma desenhar o ícone borrado/esticado. Se PyGObject estiver disponível,
-# usamos AppIndicator; senão deixamos o pystray escolher.
-if sys.platform.startswith("linux") and not os.environ.get("PYSTRAY_BACKEND"):
-    try:
-        import gi
-        try:
-            gi.require_version("AyatanaAppIndicator3", "0.1")
-        except Exception:
-            gi.require_version("AppIndicator3", "0.1")
-        os.environ["PYSTRAY_BACKEND"] = "appindicator"
-    except Exception:
-        pass
 
 try:
     import pystray
@@ -100,7 +152,7 @@ except Exception:
 # CONSTANTES (espelhando modulos/tox_remoto.py - NÃO mude sem mudar os dois)
 # ===========================================================================
 
-VERSAO = "3.5"
+VERSAO = "4.2"
 PORTA_LOCAL = 2100
 DICA_REDE_INTERVALO = 12
 BOOT_TIMEOUT_RTT = 1.5
@@ -115,6 +167,11 @@ ARQ_CONFIG = os.path.join(DIR_DADOS, "config.json")
 ARQ_SAVE_TOX = os.path.join(DIR_DADOS, "identidade.tox")
 ARQ_NOS = os.path.join(DIR_DADOS, "nos_bootstrap.json")
 ARQ_LOG = os.path.join(DIR_DADOS, "cliente_tox.log")
+ARQ_L2 = os.path.join(DIR_DADOS, "l2_cliente.key")
+ARQ_JANELA_LOG = os.path.join(DIR_DADOS, "janela.log")
+PORTA_FAROL = 33540
+BLOCO_TRANSF = 192 * 1024
+JANELAS_PARALELAS = 4
 DIR_STATIC = os.path.join(DIR_BASE, "static")
 
 os.makedirs(DIR_DADOS, mode=0o700, exist_ok=True)
@@ -381,6 +438,8 @@ def _configurar_assinaturas(lib):
 
 class _NoTox:
 
+    l2 = None          # CamadaL2 (definida após o login)
+
     def __init__(self, caminho_savedata, log_fn=None):
         self.lib = carregar_libtoxcore()
         self.caminho = caminho_savedata
@@ -520,11 +579,7 @@ class _NoTox:
             return
         completo = b''.join(reg['partes'][i] for i in range(total))
         self._frag.pop(k, None)
-        try:
-            msg = json.loads(completo.decode('utf-8'))
-        except Exception:
-            return
-        self._fila_msgs.put((numero, msg))
+        self._fila_msgs.put((numero, completo))
 
     def _limpar_fragmentos(self):
         agora = time.time()
@@ -537,7 +592,10 @@ class _NoTox:
         ele desconectar ou o Tox parar."""
         if self._amigos.get(numero, {}).get('status', 0) == 0:
             raise RuntimeError('Amigo desconectado')
-        bruto = json.dumps(mensagem, ensure_ascii=False).encode('utf-8')
+        if self.l2 is None:
+            raise RuntimeError('Sem camada segura: refaça o login com o '
+                               'ID RRFS')
+        bruto = self.l2.selar(numero, mensagem)      # camada 2 (v4.1)
         fid = secrets.token_bytes(4)
         total = max(1, -(-len(bruto) // MAX_FRAGMENTO))
         if total > MAX_FRAGMENTOS_MSG:
@@ -617,7 +675,8 @@ class _NoTox:
             return existente
 
         buf = (ctypes.c_uint8 * TOX_ADDRESS_SIZE).from_buffer_copy(bruto)
-        msg = "RRFS Cliente - pedido de pareamento".encode('utf-8')
+        import socket as _sk
+        msg = f"RRFS Cliente: {_sk.gethostname()}"[:200].encode('utf-8')
         mb = (ctypes.c_uint8 * len(msg)).from_buffer_copy(msg)
         erro = ctypes.c_int(0)
         with self._trava:
@@ -777,8 +836,18 @@ class _NoTox:
     def _loop_mensagens(self):
         while self._rodando:
             try:
-                numero, msg = self._fila_msgs.get(timeout=0.5)
+                numero, bruto = self._fila_msgs.get(timeout=0.5)
             except queue.Empty:
+                continue
+            if self.l2 is None:
+                continue
+            msg, resp = self.l2.abrir(numero, bruto)
+            if resp is not None:
+                try:
+                    self.enviar(numero, resp)
+                except Exception:
+                    pass
+            if msg is None:
                 continue
             if self.cb_msg:
                 try:
@@ -807,6 +876,11 @@ class ConfigCliente:
     PADRAO = {
         "tox_id_servidor": "",
         "numero_amigo_servidor": None,
+        "l2_pub_servidor": "",
+        "l2_psk": "",
+        "pasta_downloads": "",
+        "servidores": [],        # v4.2: vários servidores
+        "servidor_ativo": "",
     }
 
     def __init__(self, caminho):
@@ -1367,6 +1441,47 @@ if _TEM_WEBSOCKET:
 
 config = ConfigCliente(ARQ_CONFIG)
 notox = _NoTox(ARQ_SAVE_TOX)
+
+
+class L2Multi:
+    """Uma CamadaL2 por servidor (cada um tem chave pública e PSK
+    próprias). O Tox identifica o servidor pelo número do amigo."""
+
+    def __init__(self):
+        self._m = {}
+
+    def registrar(self, numero, camada):
+        self._m[numero] = camada
+
+    def remover(self, numero):
+        self._m.pop(numero, None)
+
+    def pronto(self, numero):
+        c = self._m.get(numero)
+        return bool(c and c.pronto(numero))
+
+    def esquecer(self, numero):
+        c = self._m.get(numero)
+        if c:
+            c.esquecer(numero)
+
+    def iniciar(self, numero):
+        return self._m[numero].iniciar(numero)
+
+    def selar(self, numero, msg):
+        c = self._m.get(numero)
+        if not c:
+            raise RuntimeError("Servidor sem canal seguro configurado")
+        return c.selar(numero, msg)
+
+    def abrir(self, numero, bruto):
+        c = self._m.get(numero)
+        return c.abrir(numero, bruto) if c else (None, None)
+
+
+notox.l2 = L2Multi()
+
+
 gerenciador = GerenciadorRequisicoes(notox, lambda: config["numero_amigo_servidor"])
 tuneis = GerenciadorTuneis(notox, lambda: config["numero_amigo_servidor"])
 
@@ -1375,10 +1490,16 @@ _estado = {
     "servicos": [],
     "lista_ok": False,
 }
+_topicos = {}            # topico -> {"hash": h, "dados": {...}}
+_topicos_lock = threading.Lock()
+_versao_estado = {"v": 0}
+_rpc_pend = {}           # id -> {"ev": Event, "resp": dict}
 _dica_servidor = {}
 _ssh_pendentes = {}
 _listeners = {}
 _listeners_lock = threading.Lock()
+_srv_rt = {}             # sid -> {"topicos", "conectado", "seguro"}
+_num2sid = {}            # número do amigo Tox -> sid do servidor
 
 
 def _sincronizar_listeners():
@@ -1408,6 +1529,110 @@ def _sincronizar_listeners():
                     l.iniciar()
     except Exception:
         log.exception("sincronizar_listeners")
+
+
+def _bump_estado():
+    _versao_estado["v"] += 1
+
+
+def _iniciar_l2_loop(numero):
+    """Handshake da camada 2 (repete até o servidor responder)."""
+    for _ in range(12):
+        l2 = notox.l2
+        if not l2 or l2.pronto(numero):
+            return
+        if not notox.status_conexao_amigo(numero):
+            return
+        try:
+            notox.enviar(numero, l2.iniciar(numero))
+        except Exception as e:
+            log.debug("l2 iniciar: %s", e)
+        for _ in range(10):
+            time.sleep(0.5)
+            if l2.pronto(numero):
+                return
+
+
+def _enviar_sync(numero):
+    """Informa ao servidor os hashes que já temos: ele manda só o
+    que mudou (primeira vez: tudo, uma única vez)."""
+    sid = _num2sid.get(numero)
+    with _topicos_lock:
+        top = _srv_rt.get(sid, {}).get("topicos", {})
+        hashes = {t: i["hash"] for t, i in top.items()}
+    try:
+        notox.enviar(numero, {"tipo": "sync", "hashes": hashes})
+    except Exception as e:
+        log.debug("sync: %s", e)
+
+
+def _servicos_ativos(dados_topico):
+    ativos = []
+    for sv in (dados_topico or {}).get("servicos", []):
+        if sv.get("ativo"):
+            ativos.append({k: sv.get(k) for k in (
+                "id", "nome", "tipo", "comentario", "porta_externa",
+                "porta_cliente")})
+    return ativos
+
+
+def _aplicar_servicos_do_ativo():
+    """Recalcula os serviços/portas do servidor ATIVO a partir dos
+    tópicos guardados (também depois de uma reconexão)."""
+    rt = _srv_rt.get(config["servidor_ativo"])
+    if not rt:
+        _estado["servicos"] = []
+        _estado["lista_ok"] = False
+    else:
+        with _topicos_lock:
+            item = rt["topicos"].get("servicos")
+        _estado["servicos"] = _servicos_ativos(item["dados"]) if item else []
+        _estado["lista_ok"] = bool(item)
+    _sincronizar_listeners()
+
+
+def _receber_evento(msg, numero):
+    topico = str(msg.get("topico", ""))[:40]
+    sid = _num2sid.get(numero)
+    if not topico or not sid:
+        return
+    with _topicos_lock:
+        _srv_rt[sid]["topicos"][topico] = {"hash": msg.get("hash", ""),
+                                           "dados": msg.get("dados", {})}
+    if topico == "sistema":              # o nome do servidor é o hostname
+        host = (msg.get("dados") or {}).get("hostname")
+        cs = _srv_cfg(sid)
+        if host and cs and cs.get("nome") != host:
+            cs["nome"] = host
+            config.salvar()
+    if topico == "servicos" and sid == config["servidor_ativo"]:
+        _aplicar_servicos_do_ativo()
+    _bump_estado()
+
+
+def _sid_de(sid):
+    return sid or config["servidor_ativo"]
+
+
+def chamar_rpc(cmd, args=None, timeout=60, sid=None):
+    """Executa um comando em um servidor (padrão: o ativo)."""
+    cs = _srv_cfg(_sid_de(sid))
+    numero = cs.get("numero") if cs else None
+    if numero is None or not notox.status_conexao_amigo(numero):
+        return {"sucesso": False, "erro": "Servidor desconectado."}
+    rid = uuid.uuid4().hex
+    pend = {"ev": threading.Event(), "resp": None}
+    _rpc_pend[rid] = pend
+    try:
+        notox.enviar(numero, {"tipo": "rpc", "id": rid, "cmd": cmd,
+                              "args": args or {}})
+        if not pend["ev"].wait(timeout):
+            return {"sucesso": False, "erro": "Tempo esgotado."}
+        return pend["resp"] or {"sucesso": False, "erro": "Sem resposta."}
+    except Exception as e:
+        return {"sucesso": False, "erro": str(e)}
+    finally:
+        _rpc_pend.pop(rid, None)
 
 
 def _on_status_rede(status):
@@ -1460,11 +1685,19 @@ def _loop_rota():
 
 def _on_status_amigo(numero, status):
     conectado = status != 0
+    sid = _num2sid.get(numero)
+    if sid:
+        rt = _srv_rt[sid]
+        rt["conectado"] = conectado
+        if conectado:
+            threading.Thread(target=_iniciar_l2_loop, args=(numero,),
+                             daemon=True, name="L2").start()
+        else:
+            rt["seguro"] = False
+            notox.l2.esquecer(numero)
+        _bump_estado()
     if numero == config["numero_amigo_servidor"]:
         _estado["amigo_conectado"] = conectado
-        if conectado:
-            threading.Thread(target=_enviar_dica_rede, args=(numero,),
-                             daemon=True, name="Dica").start()
         if not conectado:
             _estado["servicos"] = []
             _estado["lista_ok"] = False
@@ -1477,12 +1710,39 @@ def _on_status_amigo(numero, status):
 
 def _on_mensagem(numero, msg):
     tipo = msg.get("tipo", "")
-    if tipo == "dica_rede":
+    # servidores em segundo plano só alimentam o resumo (estado/RPC)
+    if (numero != config["numero_amigo_servidor"]
+            and tipo not in ("l2_pronto", "l2_refazer", "evento",
+                             "rpc_resp")):
+        return
+    if tipo == "l2_pronto":
+        sid = _num2sid.get(numero)
+        if sid:
+            _srv_rt[sid]["seguro"] = True
+        if numero == config["numero_amigo_servidor"]:
+            _aplicar_servicos_do_ativo()      # rebuild após reconexão
+        log.info("Canal seguro (2 camadas) estabelecido")
+        threading.Thread(target=_enviar_sync, args=(numero,),
+                         daemon=True, name="Sync").start()
+        threading.Thread(target=_enviar_dica_rede, args=(numero,),
+                         daemon=True, name="Dica").start()
+        _bump_estado()
+    elif tipo == "l2_refazer":
+        threading.Thread(target=_iniciar_l2_loop, args=(numero,),
+                         daemon=True, name="L2").start()
+    elif tipo == "dica_rede":
         _receber_dica_rede(msg)
-    elif tipo == "lista_servicos":
+    elif tipo == "lista_servicos":          # servidores antigos
         _estado["servicos"] = msg.get("dados", [])
         _estado["lista_ok"] = True
         _sincronizar_listeners()
+    elif tipo == "evento":
+        _receber_evento(msg, numero)
+    elif tipo == "rpc_resp":
+        pend = _rpc_pend.get(str(msg.get("id", "")))
+        if pend:
+            pend["resp"] = msg.get("dados", {})
+            pend["ev"].set()
     elif tipo.startswith("http_resposta"):
         gerenciador.tratar_mensagem(numero, msg)
     elif tipo.startswith("tcp_"):
@@ -1501,15 +1761,156 @@ notox.cb_status_amigo = _on_status_amigo
 notox.cb_msg = _on_mensagem
 
 
-def _loop_servicos():
+def _srv_cfg(sid):
+    return next((x for x in (config["servidores"] or [])
+                 if x["id"] == sid), None)
+
+
+def _registrar_servidor(cs):
+    """Amigo Tox + camada 2 deste servidor."""
+    try:
+        numero = notox.adicionar_amigo_por_endereco(cs["tox_id"])
+    except Exception:
+        log.exception("registrar servidor")
+        numero = cs.get("numero")
+    cs["numero"] = numero
+    if numero is None:
+        return
+    priv, _ = gerar_chave_cliente(ARQ_L2)
+    notox.l2.registrar(numero, CamadaL2(
+        "cliente", priv, bytes.fromhex(cs["l2_psk"]),
+        pub_servidor=bytes.fromhex(cs["l2_pub"])))
+    _num2sid[numero] = cs["id"]
+    rt = _srv_rt.setdefault(cs["id"], {"topicos": {}, "conectado": False,
+                                       "seguro": False})
+    rt["conectado"] = bool(notox.status_conexao_amigo(numero))
+
+
+def _ativar_servidor(sid):
+    """Define o servidor usado pelos túneis, SSH, proxy e portas
+    externas. Os demais continuam conectados em segundo plano."""
+    global _topicos
+    antigo = config["numero_amigo_servidor"]
+    cs = _srv_cfg(sid)
+    d = config.dados
+    if cs is None:
+        d.update(servidor_ativo="", tox_id_servidor="", l2_pub_servidor="",
+                 l2_psk="", numero_amigo_servidor=None)
+        _estado["amigo_conectado"] = False
+        with _topicos_lock:
+            _topicos = {}
+    else:
+        d.update(servidor_ativo=cs["id"], tox_id_servidor=cs["tox_id"],
+                 l2_pub_servidor=cs["l2_pub"], l2_psk=cs["l2_psk"],
+                 numero_amigo_servidor=cs.get("numero"))
+        with _topicos_lock:
+            _topicos = _srv_rt[cs["id"]]["topicos"]
+        _estado["amigo_conectado"] = _srv_rt[cs["id"]]["conectado"]
+    config.salvar()
+    if antigo is not None and antigo != config["numero_amigo_servidor"]:
+        gerenciador.ao_amigo_desconectar(antigo)
+        tuneis.ao_amigo_desconectar()
+    _aplicar_servicos_do_ativo()
+    _bump_estado()
+    if _TEM_TRAY and _tray_icon is not None:
+        _atualizar_icone_tray()
+
+
+def _carregar_servidores():
+    lista = config["servidores"] or []
+    if (not lista and config["tox_id_servidor"] and config["l2_pub_servidor"]
+            and config["l2_psk"]):            # migra o servidor único
+        lista = [{"id": config["tox_id_servidor"][:12].lower(), "nome": "",
+                  "tox_id": config["tox_id_servidor"],
+                  "l2_pub": config["l2_pub_servidor"],
+                  "l2_psk": config["l2_psk"],
+                  "numero": config["numero_amigo_servidor"]}]
+    config.dados["servidores"] = lista
+    for cs in lista:
+        _registrar_servidor(cs)
+    ativo = config["servidor_ativo"]
+    if not _srv_cfg(ativo):
+        ativo = lista[0]["id"] if lista else ""
+    _ativar_servidor(ativo)
+
+
+def _remover_servidor(sid):
+    cs = _srv_cfg(sid)
+    if not cs:
+        return False
+    numero = cs.get("numero")
+    if numero is not None:
+        try:
+            notox.remover_amigo(numero)
+        except Exception:
+            log.exception("remover amigo")
+        notox.l2.esquecer(numero)
+        notox.l2.remover(numero)
+        _num2sid.pop(numero, None)
+    _srv_rt.pop(sid, None)
+    config.dados["servidores"] = [x for x in config["servidores"]
+                                  if x["id"] != sid]
+    config.salvar()
+    if config["servidor_ativo"] == sid:
+        resto = sorted(config["servidores"],
+                       key=lambda x: (x.get("nome") or "").lower())
+        _ativar_servidor(resto[0]["id"] if resto else "")
+    else:
+        _bump_estado()
+    return True
+
+
+def _loop_farol():
+    """Sem internet / sem rota direta: pergunta na LAN onde estão os
+    servidores (UDP 33540) e faz bootstrap direto no IP informado."""
+    import socket as sk
     while True:
-        time.sleep(5)
-        numero = config["numero_amigo_servidor"]
-        if numero is not None and notox.status_conexao_amigo(numero):
-            try:
-                notox.enviar(numero, {"tipo": "listar_servicos"})
-            except Exception:
-                pass
+        time.sleep(8)
+        try:
+            chamadas = []
+            for cs in list(config["servidores"] or []):
+                numero = cs.get("numero")
+                if numero is None or notox.status_amigo(numero) == 2:
+                    continue                      # já está em UDP direto
+                pub = bytes.fromhex(cs["tox_id"])[:32]
+                chamadas.append(b"RRFS?" + hashlib.sha256(pub).digest()[:8])
+            if not chamadas:
+                continue
+            destinos = {"255.255.255.255"}
+            for ip in _ips_lan_locais():
+                p = ip.split(".")
+                if len(p) == 4:
+                    destinos.add(".".join(p[:3] + ["255"]))
+            sock = sk.socket(sk.AF_INET, sk.SOCK_DGRAM)
+            sock.setsockopt(sk.SOL_SOCKET, sk.SO_BROADCAST, 1)
+            sock.settimeout(0.6)
+            for chamada in chamadas:
+                for d in destinos:
+                    try:
+                        sock.sendto(chamada, (d, PORTA_FAROL))
+                    except OSError:
+                        pass
+            fim = time.time() + 1.5
+            while time.time() < fim:
+                try:
+                    dados, origem = sock.recvfrom(2048)
+                except sk.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    r = json.loads(dados.decode("utf-8"))
+                    ips = list(r.get("ips") or [])
+                    if origem[0] not in ips and _ip_lan_valido(origem[0]):
+                        ips.insert(0, origem[0])
+                    log.info("Farol LAN: servidor em %s", ", ".join(ips))
+                    notox.aplicar_dica_lan(ips, r.get("porta"),
+                                           r.get("dht_id"))
+                except Exception:
+                    pass
+            sock.close()
+        except Exception:
+            log.exception("loop_farol")
 
 
 def _loop_bootstrap_periodico():
@@ -1782,7 +2183,7 @@ LOGIN_HTML = r"""<!doctype html>
     </div>
   </div>
   <h2>🔑 Conectar ao Servidor (Tox)</h2>
-  <p>Cole o ID Tox (76 caracteres) exibido no painel do servidor:</p>
+  <p>Cole o ID RRFS (204 caracteres) mostrado pelo instalador do servidor:</p>
   <textarea id="endereco" placeholder="Endereço Tox (hex)..." autocomplete="off" onkeydown="if(event.key==='Enter'&&event.ctrlKey)entrar()"></textarea>
   <button onclick="entrar()">Conectar</button>
   <div class="erro" id="erro"></div>
@@ -1812,33 +2213,47 @@ def login_pagina():
     return Response(LOGIN_HTML, mimetype="text/html")
 
 
+def _parear(texto):
+    """ID RRFS (204 hex): ADICIONA um servidor (ou atualiza o existente)
+    e o torna o servidor ativo."""
+    partes = separar_id_rrfs(texto)
+    if not partes:
+        return {"ok": False, "erro":
+                "ID RRFS inválido: cole os 204 caracteres mostrados pelo "
+                "instalador (Tox + chave L2 + PSK)."}
+    tox_addr, l2_pub, l2_psk = partes
+    sid = tox_addr[:12].lower()
+    cs = _srv_cfg(sid)
+    if cs is None:
+        cs = {"id": sid, "nome": "", "tox_id": tox_addr, "l2_pub": l2_pub,
+              "l2_psk": l2_psk, "numero": None}
+        config["servidores"].append(cs)
+    else:
+        cs.update(tox_id=tox_addr, l2_pub=l2_pub, l2_psk=l2_psk)
+    try:
+        _registrar_servidor(cs)
+    except Exception as e:
+        log.exception("parear")
+        return {"ok": False, "erro": str(e)}
+    if cs.get("numero") is None:
+        config.dados["servidores"] = [x for x in config["servidores"]
+                                      if x["id"] != sid]
+        config.salvar()
+        return {"ok": False, "erro": "Não foi possível adicionar o servidor."}
+    config.salvar()
+    _ativar_servidor(sid)
+    return {"ok": True, "id": sid}
+
+
 @app.route("/api/login", methods=["POST"])
 def api_login():
     d = request.get_json(force=True, silent=True) or {}
-    endereco = (d.get("endereco") or "").strip().upper()
-    if not RE_ADDR.match(endereco):
-        return jsonify({"ok": False, "erro": "Endereço Tox inválido (precisa ter 76 caracteres hex)."})
-    try:
-        numero = notox.adicionar_amigo_por_endereco(endereco)
-    except Exception as e:
-        log.exception("api_login")
-        return jsonify({"ok": False, "erro": str(e)})
-    config["tox_id_servidor"] = endereco
-    config["numero_amigo_servidor"] = numero
-    _estado["servicos"] = []
-    _estado["lista_ok"] = False
-    _sincronizar_listeners()
-    return jsonify({"ok": True})
+    return jsonify(_parear(d.get("endereco") or ""))
 
 
 @app.route("/api/logout", methods=["POST"])
 def api_logout():
-    config["tox_id_servidor"] = ""
-    config["numero_amigo_servidor"] = None
-    _estado["servicos"] = []
-    _estado["lista_ok"] = False
-    _estado["amigo_conectado"] = False
-    _sincronizar_listeners()
+    _remover_servidor(config["servidor_ativo"])
     return jsonify({"ok": True})
 
 
@@ -1974,6 +2389,531 @@ if _TEM_WEBSOCKET:
 
 
 # ===========================================================================
+# ADMINISTRAÇÃO DO SERVIDOR (/admin) - protegida por token local
+# ===========================================================================
+
+ARQ_TOKEN = os.path.join(DIR_DADOS, "token_admin")
+ARQ_URL = os.path.join(DIR_DADOS, "abrir_admin.url")
+HOSTS_OK = {f"127.0.0.1:{PORTA_LOCAL}", f"localhost:{PORTA_LOCAL}"}
+
+
+def _obter_token():
+    try:
+        with open(ARQ_TOKEN, "r", encoding="utf-8") as f:
+            t = f.read().strip()
+            if len(t) >= 32:
+                return t
+    except OSError:
+        pass
+    t = secrets.token_urlsafe(32)
+    with open(ARQ_TOKEN, "w", encoding="utf-8") as f:
+        f.write(t)
+    os.chmod(ARQ_TOKEN, 0o600)
+    return t
+
+
+TOKEN_ADMIN = _obter_token()
+
+
+def url_admin():
+    return f"http://127.0.0.1:{PORTA_LOCAL}/admin?t={TOKEN_ADMIN}"
+
+
+def _gravar_url():
+    try:
+        with open(ARQ_URL, "w", encoding="utf-8") as f:
+            f.write(url_admin() + "\n")
+        os.chmod(ARQ_URL, 0o600)
+    except OSError:
+        pass
+
+
+@app.before_request
+def _guarda_admin():
+    if not (request.path.startswith("/admin")
+            or request.path.startswith("/api/admin")
+            or request.path in ("/login", "/api/login", "/api/logout")):
+        return None
+    if (request.host or "").lower() not in HOSTS_OK:       # DNS rebinding
+        return Response("Host inválido", status=403)
+    t = request.args.get("t", "")
+    if request.path == "/admin" and t and secrets.compare_digest(
+            t, TOKEN_ADMIN):
+        r = redirect("/admin")
+        r.set_cookie("rrfs_tok", TOKEN_ADMIN, httponly=True,
+                     samesite="Strict", max_age=30 * 86400)
+        return r
+    ck = request.cookies.get("rrfs_tok", "")
+    if not ck or not secrets.compare_digest(ck, TOKEN_ADMIN):
+        return Response(
+            "Acesso negado. Abra a administração pelo ícone da bandeja "
+            "(\"Administrar servidor\") ou pelo arquivo abrir_admin.url.",
+            status=403)
+    if request.method == "POST":
+        origem = request.headers.get("Origin", "")
+        if origem and origem.replace("http://", "") not in HOSTS_OK:
+            return Response("Origem inválida", status=403)
+    return None
+
+
+@app.route("/admin")
+def admin_pagina():
+    caminho = os.path.join(DIR_BASE, "admin_ui.html")
+    try:
+        with open(caminho, "rb") as f:
+            return Response(f.read(), mimetype="text/html")
+    except OSError:
+        return Response("admin_ui.html não encontrado", status=500)
+
+
+def _liberados():
+    """Serviços liberados pelo administrador, com o estado local."""
+    saida = []
+    for sv in list(_estado["servicos"]):
+        d = dict(sv)
+        d["url"] = (f"http://s-{d['id']}.localhost:{PORTA_LOCAL}/"
+                    if d.get("tipo") == "http" else "")
+        if d.get("porta_externa"):
+            with _listeners_lock:
+                lis = _listeners.get(d.get("id"))
+            d["porta_local_ok"] = bool(lis and lis.ok)
+            d["porta_local_erro"] = (lis.erro if lis and lis.erro
+                                     else "Abrindo porta local…")
+        saida.append(d)
+    return saida
+
+
+def _resumo_servidor(sid):
+    rt = _srv_rt.get(sid, {})
+    with _topicos_lock:
+        t = {k: v["dados"] for k, v in rt.get("topicos", {}).items()}
+    sis, rede = t.get("sistema", {}), t.get("rede", {})
+    fw = (t.get("firewall", {}) or {}).get("status", {})
+    hw = (t.get("hardware", {}) or {}).get("opcoes", {})
+    av, aa = t.get("antivirus", {}), t.get("selinux", {})
+    up, cl = t.get("atualizacoes", {}), t.get("clientes", {})
+    return {
+        "versao": sis.get("versao"), "boot_ts": sis.get("boot_ts"),
+        "cpu": sis.get("cpu_pct"), "mem": sis.get("mem_pct"),
+        "disco": sis.get("disco_pct"), "luks": sis.get("luks"),
+        "rede_estado": rede.get("estado"), "rede_tipo": rede.get("tipo"),
+        "ssid": rede.get("ssid"), "ip": rede.get("ip"),
+        "fw_ativo": fw.get("ativo"), "aa_ativo": aa.get("ativo"),
+        "av_instalado": av.get("instalado"),
+        "av_daemon": av.get("daemon_ativo"),
+        "av_scan": av.get("scan_ativo"),
+        "updates": up.get("pendentes"),
+        "reinicio": up.get("reinicio_necessario"),
+        "pendentes": len((cl or {}).get("pendentes", [])),
+        "bloqueios": sum(1 for v in hw.values() if v),
+        "tem_dados": bool(t),
+    }
+
+
+def _servidores_resumo():
+    saida = []
+    for cs in config["servidores"] or []:
+        rt = _srv_rt.get(cs["id"], {})
+        saida.append({"id": cs["id"], "nome": cs.get("nome") or "",
+                      "conectado": bool(rt.get("conectado")),
+                      "seguro": bool(rt.get("seguro")),
+                      "ativo": cs["id"] == config["servidor_ativo"],
+                      "resumo": _resumo_servidor(cs["id"])})
+    saida.sort(key=lambda x: (x["nome"] or "~").lower())
+    return saida
+
+
+@app.route("/api/admin/estado")
+def api_admin_estado():
+    """Só devolve dados se mudou (v). Consulta é LOCAL (sem Tox)."""
+    lib = _liberados()
+    v = "%d-%08x" % (_versao_estado["v"], zlib.crc32(
+        json.dumps(lib, sort_keys=True).encode()))
+    if request.args.get("v") == v:
+        return jsonify({"v": v, "mudou": False})
+    ativo = config["servidor_ativo"]
+    rt = _srv_rt.get(ativo, {})
+    with _topicos_lock:
+        dados = {t: i["dados"] for t, i in _topicos.items()}
+    return jsonify({
+        "v": v, "mudou": True,
+        "sessao": bool(config["servidores"]),
+        "ativo": ativo,
+        "conectado": bool(rt.get("conectado")),
+        "seguro": bool(rt.get("seguro")),
+        "rota": (notox.status_amigo(config["numero_amigo_servidor"])
+                 if config["numero_amigo_servidor"] is not None else 0),
+        "servidores": _servidores_resumo(),
+        "liberados": lib, "pasta_downloads": _pasta_downloads(),
+        "topicos": dados,
+    })
+
+
+@app.route("/api/admin/servidor/ativar", methods=["POST"])
+def api_admin_servidor_ativar():
+    d = request.get_json(force=True, silent=True) or {}
+    if not _srv_cfg(str(d.get("id", ""))):
+        return jsonify({"sucesso": False, "erro": "Servidor não encontrado"})
+    _ativar_servidor(str(d["id"]))
+    return jsonify({"sucesso": True})
+
+
+@app.route("/api/admin/servidor/remover", methods=["POST"])
+def api_admin_servidor_remover():
+    d = request.get_json(force=True, silent=True) or {}
+    ok = _remover_servidor(str(d.get("id", "")))
+    return jsonify({"sucesso": ok, "mensagem": "Servidor removido do cliente"
+                    if ok else "", "erro": "" if ok else "Não encontrado"})
+
+
+# ── transferências de arquivos (progresso fica só aqui, local) ─────────
+_transf = {}
+_transf_lock = threading.Lock()
+
+
+class _Abortar(Exception):
+    pass
+
+
+def _pasta_downloads():
+    p = config["pasta_downloads"] or os.path.join(
+        os.path.expanduser("~"), "Downloads", "RRFS_Servidor")
+    os.makedirs(p, exist_ok=True)
+    return p
+
+
+def _nova_transf(nome, direcao, total=0):
+    tid = uuid.uuid4().hex[:8]
+    with _transf_lock:
+        _transf[tid] = {"id": tid, "nome": nome, "dir": direcao,
+                        "srv": config["servidor_ativo"],
+                        "feito": 0, "total": total, "estado": "ativo",
+                        "erro": "", "cancelar": False,
+                        "t0": time.time(), "fim": 0}
+        if len(_transf) > 40:           # descarta as mais antigas já prontas
+            for k in [k for k, v in sorted(_transf.items(),
+                      key=lambda kv: kv[1]["t0"])
+                      if v["estado"] != "ativo"][:10]:
+                _transf.pop(k, None)
+    return tid
+
+
+def _fim_transf(tid, erro=""):
+    t = _transf.get(tid)
+    if t:
+        t["fim"] = time.time()
+        t["estado"] = ("cancelada" if t["cancelar"] else
+                       "erro" if erro else "ok")
+        t["erro"] = erro
+
+
+def _livre(caminho):
+    if not os.path.lexists(caminho):
+        return caminho
+    base, ext = os.path.splitext(caminho)
+    n = 2
+    while os.path.lexists(f"{base} ({n}){ext}"):
+        n += 1
+    return f"{base} ({n}){ext}"
+
+
+def _extrair_seguro(tgz, destino):
+    """Extrai o tar.gz de uma pasta sem permitir sair do destino."""
+    tmp = os.path.join(destino, ".rrfs-ext-" + uuid.uuid4().hex[:8])
+    os.makedirs(tmp)
+    base = os.path.realpath(tmp)
+    try:
+        with tarfile.open(tgz, "r:gz") as tf:
+            for m in tf:
+                alvo = os.path.realpath(os.path.join(base, m.name))
+                if not (alvo == base or alvo.startswith(base + os.sep)):
+                    raise ValueError("arquivo fora da pasta destino")
+                if m.isdev() or m.isfifo():
+                    continue
+                if m.issym() or m.islnk():
+                    ref = os.path.join(
+                        os.path.dirname(alvo) if m.issym() else base,
+                        m.linkname)
+                    ref = os.path.realpath(ref)
+                    if not (ref == base or ref.startswith(base + os.sep)):
+                        continue
+                try:
+                    tf.extract(m, base, filter="data")
+                except TypeError:
+                    tf.extract(m, base)
+        nomes = os.listdir(base)
+        final = None
+        for n in nomes:
+            final = _livre(os.path.join(destino, n))
+            shutil.move(os.path.join(base, n), final)
+        return final
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _com_retry(tid, cmd, args, tent=3):
+    ultimo = {}
+    for _ in range(tent):
+        if _transf[tid]["cancelar"]:
+            raise _Abortar()
+        ultimo = chamar_rpc(cmd, args, 120, _transf[tid]["srv"])
+        if ultimo.get("sucesso"):
+            return ultimo
+    raise RuntimeError(ultimo.get("erro", "falha na transferência"))
+
+
+def _tarefa_baixar(tid, remoto, destino_dir):
+    sid = None
+    fd = None
+    part = None
+    try:
+        r = _com_retry(tid, "arq.baixar_preparar", {"caminho": remoto})
+        sid, tam = r["id"], int(r["tamanho"])
+        bloco = int(r.get("bloco", BLOCO_TRANSF))
+        _transf[tid].update(nome=r["nome"], total=tam)
+        os.makedirs(destino_dir, exist_ok=True)
+        final = _livre(os.path.join(destino_dir, r["nome"]))
+        part = final + ".rrfs-parcial"
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+
+        def pegar(off):
+            x = _com_retry(tid, "arq.baixar_bloco", {"id": sid, "off": off})
+            dados = base64.b64decode(x["dados"])
+            os.pwrite(fd, dados, off)
+            _transf[tid]["feito"] += len(dados)
+
+        with ThreadPoolExecutor(JANELAS_PARALELAS) as ex:
+            for _ in ex.map(pegar, range(0, tam, bloco)):
+                pass
+        os.close(fd)
+        fd = None
+        if r.get("pasta"):
+            _extrair_seguro(part, destino_dir)
+            os.remove(part)
+        else:
+            os.replace(part, final)
+        part = None
+        _fim_transf(tid)
+    except _Abortar:
+        _fim_transf(tid)
+    except Exception as e:
+        log.exception("baixar")
+        _fim_transf(tid, str(e))
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if part and os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+        if sid:
+            chamar_rpc("arq.baixar_fim", {"id": sid}, 15, _transf[tid]["srv"])
+
+
+def _tarefa_enviar(tid, itens, destino_remoto, apagar_depois=False):
+    """itens: [(caminho_local, nome_relativo_remoto)]"""
+    try:
+        for local, rel in itens:
+            if _transf[tid]["cancelar"]:
+                raise _Abortar()
+            tam = os.path.getsize(local)
+            r = _com_retry(tid, "arq.enviar_iniciar", {
+                "destino": destino_remoto, "nome": rel, "tamanho": tam})
+            sid = r["id"]
+            bloco = int(r.get("bloco", BLOCO_TRANSF))
+            fd = os.open(local, os.O_RDONLY)
+            try:
+                def mandar(off):
+                    dados = os.pread(fd, bloco, off)
+                    _com_retry(tid, "arq.enviar_bloco", {
+                        "id": sid, "off": off,
+                        "dados": base64.b64encode(dados).decode("ascii")})
+                    _transf[tid]["feito"] += len(dados)
+                with ThreadPoolExecutor(JANELAS_PARALELAS) as ex:
+                    for _ in ex.map(mandar, range(0, tam, bloco)):
+                        pass
+                _com_retry(tid, "arq.enviar_fim", {"id": sid})
+            except BaseException:
+                chamar_rpc("arq.enviar_cancelar", {"id": sid}, 15,
+                           _transf[tid]["srv"])
+                raise
+            finally:
+                os.close(fd)
+        _fim_transf(tid)
+    except _Abortar:
+        _fim_transf(tid)
+    except Exception as e:
+        log.exception("enviar")
+        _fim_transf(tid, str(e))
+    finally:
+        if apagar_depois:
+            for local, _ in itens:
+                try:
+                    os.remove(local)
+                except OSError:
+                    pass
+
+
+@app.route("/api/admin/arq/baixar", methods=["POST"])
+def api_admin_arq_baixar():
+    d = request.get_json(force=True, silent=True) or {}
+    ids = []
+    for caminho in (d.get("caminhos") or [])[:50]:
+        tid = _nova_transf(os.path.basename(str(caminho)) or "/", "baixar")
+        threading.Thread(target=_tarefa_baixar, daemon=True,
+                         args=(tid, str(caminho), _pasta_downloads()),
+                         name="Baixar").start()
+        ids.append(tid)
+    return jsonify({"sucesso": True, "ids": ids,
+                    "mensagem": f"Baixando para {_pasta_downloads()}"})
+
+
+@app.route("/api/admin/arq/enviar", methods=["POST"])
+def api_admin_arq_enviar():
+    """Arquivos escolhidos no navegador/janela (multipart)."""
+    destino = request.form.get("destino", "/")
+    rels = request.form.getlist("rel")
+    arquivos = request.files.getlist("f")
+    pasta_tmp = os.path.join(DIR_DADOS, "tmp_envio")
+    os.makedirs(pasta_tmp, mode=0o700, exist_ok=True)
+    itens, total = [], 0
+    for rel, f in zip(rels, arquivos):
+        tmp = os.path.join(pasta_tmp, uuid.uuid4().hex)
+        f.save(tmp)
+        total += os.path.getsize(tmp)
+        itens.append((tmp, rel))
+    if not itens:
+        return jsonify({"sucesso": False, "erro": "Nenhum arquivo"})
+    nome = itens[0][1] if len(itens) == 1 else f"{len(itens)} arquivos"
+    tid = _nova_transf(nome, "enviar", total)
+    threading.Thread(target=_tarefa_enviar, daemon=True, name="Enviar",
+                     args=(tid, itens, destino, True)).start()
+    return jsonify({"sucesso": True, "id": tid})
+
+
+@app.route("/api/admin/arq/enviar_local", methods=["POST"])
+def api_admin_arq_enviar_local():
+    """Envia arquivo/pasta do PC pelo CAMINHO local (sem cópia)."""
+    d = request.get_json(force=True, silent=True) or {}
+    destino = d.get("destino", "/")
+    itens = []
+    for c in (d.get("caminhos") or [])[:20]:
+        c = os.path.abspath(os.path.expanduser(str(c)))
+        if os.path.isfile(c):
+            itens.append((c, os.path.basename(c)))
+        elif os.path.isdir(c):
+            raiz = os.path.basename(c.rstrip(os.sep))
+            for atual, _, fs in os.walk(c):
+                for fn in fs:
+                    cam = os.path.join(atual, fn)
+                    if os.path.isfile(cam) and not os.path.islink(cam):
+                        itens.append((cam, os.path.join(
+                            raiz, os.path.relpath(cam, c))))
+    if not itens:
+        return jsonify({"sucesso": False,
+                        "erro": "Caminho local não encontrado"})
+    total = sum(os.path.getsize(i[0]) for i in itens)
+    tid = _nova_transf(f"{len(itens)} arquivo(s)", "enviar", total)
+    threading.Thread(target=_tarefa_enviar, daemon=True, name="Enviar",
+                     args=(tid, itens, destino, False)).start()
+    return jsonify({"sucesso": True, "id": tid})
+
+
+@app.route("/api/admin/transf")
+def api_admin_transf():
+    agora = time.time()
+    saida = []
+    for t in sorted(_transf.values(), key=lambda x: -x["t0"]):
+        dur = max(0.5, (t["fim"] or agora) - t["t0"])
+        saida.append({k: t[k] for k in ("id", "nome", "dir", "feito",
+                                        "total", "estado", "erro")}
+                     | {"vel": int(t["feito"] / dur)})
+    return jsonify({"transf": saida[:15]})
+
+
+@app.route("/api/admin/transf/cancelar", methods=["POST"])
+def api_admin_transf_cancelar():
+    d = request.get_json(force=True, silent=True) or {}
+    t = _transf.get(str(d.get("id", "")))
+    if t:
+        t["cancelar"] = True
+    return jsonify({"sucesso": True})
+
+
+@app.route("/api/admin/config", methods=["POST"])
+def api_admin_config():
+    d = request.get_json(force=True, silent=True) or {}
+    pasta = str(d.get("pasta_downloads", "")).strip()
+    if pasta:
+        pasta = os.path.abspath(os.path.expanduser(pasta))
+        try:
+            os.makedirs(pasta, exist_ok=True)
+        except OSError as e:
+            return jsonify({"sucesso": False, "erro": str(e)})
+    config["pasta_downloads"] = pasta
+    _bump_estado()
+    return jsonify({"sucesso": True, "mensagem": "Pasta de downloads salva"})
+
+
+def _abrir_local(caminho):
+    import subprocess as sp
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(caminho)          # noqa
+        elif sys.platform == "darwin":
+            sp.Popen(["open", caminho])
+        else:
+            sp.Popen(["xdg-open", caminho])
+    except Exception:
+        log.exception("abrir_local")
+
+
+@app.route("/api/admin/abrir_pasta", methods=["POST"])
+def api_admin_abrir_pasta():
+    _abrir_local(_pasta_downloads())
+    return jsonify({"sucesso": True})
+
+
+RE_URL_OK = re.compile(
+    r"^http://(s-[A-Za-z0-9_-]+\.localhost|127\.0\.0\.1):%d(/[^\s]*)?$"
+    % PORTA_LOCAL)
+
+
+@app.route("/api/admin/abrir_url", methods=["POST"])
+def api_admin_abrir_url():
+    """Abre no NAVEGADOR (só serviços liberados / painel local)."""
+    d = request.get_json(force=True, silent=True) or {}
+    url = str(d.get("url", ""))
+    if not RE_URL_OK.match(url):
+        return jsonify({"sucesso": False, "erro": "URL não permitida"})
+    import webbrowser
+    webbrowser.open(url)
+    return jsonify({"sucesso": True})
+
+
+@app.route("/api/admin/parear", methods=["POST"])
+def api_admin_parear():
+    d = request.get_json(force=True, silent=True) or {}
+    r = _parear(d.get("id") or "")
+    return jsonify({"sucesso": r["ok"], "erro": r.get("erro", ""),
+                    "mensagem": "Servidor adicionado. Aguarde a conexão…"
+                    if r["ok"] else ""})
+
+
+@app.route("/api/admin/rpc", methods=["POST"])
+def api_admin_rpc():
+    d = request.get_json(force=True, silent=True) or {}
+    cmd = str(d.get("cmd", ""))[:80]
+    args = d.get("args") if isinstance(d.get("args"), dict) else {}
+    tempo = min(max(int(d.get("timeout", 60) or 60), 5), 900)
+    return jsonify(chamar_rpc(cmd, args, tempo, d.get("sid") or None))
+
+
+# ===========================================================================
 # BANDEJA DO SISTEMA
 # ===========================================================================
 
@@ -1981,24 +2921,16 @@ _tray_icon = None
 
 
 def _carregar_imagem_icone():
-    """Carrega o ícone da bandeja já no tamanho final (128x128).
-    Entregar um PNG 512x512 ao pystray faz o KDE reduzir sem filtro e o
-    ícone fica borrado; por isso preferimos static/tray.png (pré-gerado) e,
-    na falta dele, reduzimos o logo com LANCZOS."""
-    for nome in ("tray.png", "logo.png"):
-        caminho = os.path.join(DIR_STATIC, nome)
-        if os.path.exists(caminho):
-            try:
-                img = Image.open(caminho).convert("RGBA")
-                if img.size != (128, 128):
-                    img = img.resize((128, 128), Image.LANCZOS)
-                return img
-            except Exception:
-                pass
-    img = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+    caminho = os.path.join(DIR_STATIC, "logo.png")
+    if os.path.exists(caminho):
+        try:
+            return Image.open(caminho).convert("RGBA")
+        except Exception:
+            pass
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    d.ellipse((8, 8, 120, 120), fill=(79, 209, 197, 255))
-    d.ellipse((40, 40, 88, 88), fill=(17, 17, 17, 255))
+    d.ellipse((4, 4, 60, 60), fill=(79, 209, 197, 255))
+    d.ellipse((20, 20, 44, 44), fill=(17, 17, 17, 255))
     return img
 
 
@@ -2012,21 +2944,123 @@ def _atualizar_icone_tray():
         pass
 
 
-def _abrir_painel(icon=None, item=None):
-    url = f"http://127.0.0.1:{PORTA_LOCAL}/"
-    # Dentro do distrobox não há navegador: pede ao sistema do usuário
-    # (host) que abra a URL no navegador padrão dele.
-    if os.environ.get("CONTAINER_ID") or os.path.exists("/run/.containerenv"):
-        for cmd in (["distrobox-host-exec", "xdg-open", url],
-                    ["host-spawn", "xdg-open", url]):
-            try:
-                subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
-                return
-            except Exception:
-                continue
+_proc_janela = None
+
+
+def _instalar_atalho_linux():
+    """Cria o .desktop + ícone do app (barra de tarefas do KDE/GNOME no
+    Xorg e no Wayland mostram a logo por este arquivo)."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        home = os.path.expanduser("~")
+        logo = os.path.join(DIR_STATIC, "logo.png")
+        if not os.path.exists(logo):
+            return
+        pasta_ic = os.path.join(home, ".local", "share", "icons",
+                                "hicolor", "256x256", "apps")
+        os.makedirs(pasta_ic, exist_ok=True)
+        destino_ic = os.path.join(pasta_ic, "rrfs-cliente.png")
+        try:
+            from PIL import Image
+            Image.open(logo).convert("RGBA").resize(
+                (256, 256)).save(destino_ic)
+        except Exception:
+            shutil.copyfile(logo, destino_ic)
+        pasta_app = os.path.join(home, ".local", "share", "applications")
+        os.makedirs(pasta_app, exist_ok=True)
+        caminho = os.path.join(pasta_app, "rrfs-cliente.desktop")
+        conteudo = (
+            "[Desktop Entry]\nType=Application\nName=RRFS Servidores\n"
+            "Comment=Administracao remota via Tox\n"
+            f"Exec={sys.executable} {os.path.abspath(__file__)}\n"
+            f"Path={os.path.dirname(os.path.abspath(__file__))}\n"
+            "Icon=rrfs-cliente\nTerminal=false\nCategories=Network;System;\n"
+            "StartupWMClass=rrfs-cliente\nStartupNotify=false\n")
+        try:
+            with open(caminho, "r", encoding="utf-8") as f:
+                igual = f.read() == conteudo
+        except OSError:
+            igual = False
+        if not igual:
+            with open(caminho, "w", encoding="utf-8") as f:
+                f.write(conteudo)
+            import subprocess as sp
+            for cmd in (["update-desktop-database", pasta_app],
+                        ["gtk-update-icon-cache", "-f", "-t",
+                         os.path.join(home, ".local", "share", "icons",
+                                      "hicolor")]):
+                try:
+                    sp.run(cmd, capture_output=True, timeout=20)
+                except Exception:
+                    pass
+    except Exception:
+        log.exception("atalho linux")
+
+
+def _tem_webview():
+    import importlib.util
+    return importlib.util.find_spec("webview") is not None
+
+
+def _abrir_navegador():
     import webbrowser
-    webbrowser.open(url)
+    log.info("Abrindo a administração no navegador.")
+    webbrowser.open(url_admin())
+
+
+def _vigiar_janela(proc):
+    """Se a janela nativa morrer logo ao abrir (faltam GTK/Qt/WebKit),
+    cai para o navegador, para o administrador nunca ficar sem painel."""
+    global _proc_janela
+    try:
+        rc = proc.wait(10)
+    except Exception:
+        return                      # continua aberta: tudo certo
+    if rc != 0:
+        log.error("Janela nativa falhou (código %s). Veja %s",
+                  rc, ARQ_JANELA_LOG)
+        if _proc_janela is proc:
+            _proc_janela = None     # não encerra o cliente
+        _abrir_navegador()
+
+
+def _abrir_painel(icon=None, item=None):
+    """Janela nativa (Xorg/Wayland/Windows). Sem pywebview ou se ela
+    falhar: abre o navegador."""
+    global _proc_janela
+    try:
+        if _tem_webview():
+            if _proc_janela is not None and _proc_janela.poll() is None:
+                return                   # já aberta
+            import subprocess as sp
+            logf = open(ARQ_JANELA_LOG, "ab")
+            _proc_janela = sp.Popen(
+                [sys.executable, os.path.abspath(__file__), "--janela"],
+                stdout=logf, stderr=logf)
+            threading.Thread(target=_vigiar_janela, args=(_proc_janela,),
+                             daemon=True, name="VigiaJanela").start()
+        else:
+            _abrir_navegador()
+    except Exception:
+        log.exception("abrir_painel")
+        _abrir_navegador()
+
+
+def _esperar_sem_tray():
+    """Sem ícone de bandeja: fechar a janela encerra o cliente."""
+    while True:
+        time.sleep(1)
+        if _proc_janela is not None and _proc_janela.poll() is not None:
+            try:
+                notox.parar()
+            finally:
+                os._exit(0)
+
+
+def _abrir_servicos(icon=None, item=None):
+    import webbrowser
+    webbrowser.open(f"http://127.0.0.1:{PORTA_LOCAL}/")
 
 
 def _sair(icon=None, item=None):
@@ -2043,7 +3077,8 @@ def iniciar_tray():
     global _tray_icon
     imagem = _carregar_imagem_icone()
     menu = pystray.Menu(
-        pystray.MenuItem("Abrir painel", _abrir_painel, default=True),
+        pystray.MenuItem("Administrar servidor", _abrir_painel, default=True),
+        pystray.MenuItem("Serviços / SSH (painel local)", _abrir_servicos),
         pystray.MenuItem("Sair", _sair),
     )
     _tray_icon = pystray.Icon("rrfs_cliente_tox", imagem, "RRFS Cliente Tox", menu)
@@ -2082,10 +3117,11 @@ def main():
     threading.Thread(target=_bootstrap_online_inicial,
                      name="BootstrapInicialOnline", daemon=True).start()
 
+    _carregar_servidores()
     notox.iniciar_loop()
 
-    threading.Thread(target=_loop_servicos, name="Servicos", daemon=True).start()
     threading.Thread(target=_loop_rota, name="Rota", daemon=True).start()
+    threading.Thread(target=_loop_farol, name="Farol", daemon=True).start()
     threading.Thread(target=_loop_bootstrap_periodico, name="BootstrapLoop", daemon=True).start()
 
     numero = config["numero_amigo_servidor"]
@@ -2098,19 +3134,22 @@ def main():
     t_flask = threading.Thread(target=_rodar_flask, name="Flask", daemon=True)
     t_flask.start()
 
-    log.info("Painel disponível em http://127.0.0.1:%d/", PORTA_LOCAL)
+    _gravar_url()
+    log.info("Painel local em http://127.0.0.1:%d/", PORTA_LOCAL)
+    print("ADMINISTRAÇÃO (use o ícone da bandeja):", url_admin())
 
+    _instalar_atalho_linux()
+    if "--minimizado" not in sys.argv:
+        _abrir_painel()
     if _TEM_TRAY:
         try:
             iniciar_tray()
         except Exception:
-            log.exception("Falha ao iniciar bandeja do sistema, rodando apenas como serviço")
-            while True:
-                time.sleep(1)
+            log.exception("Falha ao iniciar bandeja do sistema")
+            _esperar_sem_tray()
     else:
-        log.info("pystray/PIL não disponíveis - rodando sem ícone de bandeja")
-        while True:
-            time.sleep(1)
+        log.info("pystray/PIL não disponíveis - sem ícone de bandeja")
+        _esperar_sem_tray()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,12 @@
+# RRFS Cliente Tox v4.1 (PC do administrador)
+flask>=3.0.0
+flask-sock>=0.7.0
+pystray>=0.19.5
+pillow>=10.0.0
+cryptography>=42.0.0
+# Janela nativa (Xorg e Wayland). Linux: instale também os pacotes do sistema:
+#   Debian/Ubuntu (GTK):  sudo apt install python3-gi gir1.2-webkit2-4.1 (ou 4.0)
+#   ou, via pip, o backend Qt:  pip install "pywebview[qt]"
+# Windows: usa o WebView2 do Edge (já vem no Windows 10/11).
+pywebview>=5.0
+# libtoxcore no PC (Linux: apt install libtoxcore-dev | Windows: toxcore.dll ao lado do cliente_tox.py)
