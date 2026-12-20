@@ -65,6 +65,7 @@ from modulos.rede_wifi import GerenciadorRede          # noqa: E402
 from modulos.atualizacoes import Atualizacoes          # noqa: E402
 from modulos.servicos_sistema import ServicosSistema   # noqa: E402
 from modulos.arquivos import Arquivos                  # noqa: E402
+from modulos.disco_luks import DiscoLuks               # noqa: E402
 from modulos.estado import Publicador                  # noqa: E402
 from modulos.rpc import RPC, ColetorSistema            # noqa: E402
 from modulos import config_io                          # noqa: E402
@@ -83,6 +84,7 @@ class Contexto:
         self.atualizacoes = Atualizacoes(BASE_DIR)
         self.servsys = ServicosSistema(BASE_DIR)
         self.arquivos = Arquivos(BASE_DIR)
+        self.disco = DiscoLuks(BASE_DIR)
         self.tox.set_firewall(self.firewall)
 
     def exportar(self, categorias):
@@ -145,6 +147,7 @@ def _topicos(ctx):
         'selinux':      (ctx.selinux.obter_status, 30),
         'atualizacoes': (ctx.atualizacoes.obter_status, 1800),
         'servicos_sys': (ctx.servsys.listar, 15),
+        'disco':        (ctx.disco.obter_status, 60),
     }
 
 
@@ -206,6 +209,21 @@ def main():
             except Exception as e:
                 logger.error(f'vigia firewall: {e}')
     threading.Thread(target=_vigia_fw, daemon=True, name='FW').start()
+
+    # LUKS: conclui/cancela migração de hardware e mantém o GRUB protegido
+    # (update-initramfs pode demorar: fora do caminho principal)
+    threading.Thread(target=ctx.disco.pos_boot, daemon=True,
+                     name='LUKS-pos').start()
+
+    def _vigia_grub():
+        while True:
+            time.sleep(300)
+            try:
+                if ctx.disco.cfg.get('boot', {}).get('grub'):
+                    ctx.disco.grub_corrigir()
+            except Exception as e:
+                logger.error(f'vigia grub: {e}')
+    threading.Thread(target=_vigia_grub, daemon=True, name='GRUB').start()
 
     parar = {'v': False}
 

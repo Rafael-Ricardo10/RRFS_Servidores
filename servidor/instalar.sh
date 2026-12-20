@@ -40,7 +40,7 @@ verificar_origem() {
     for f in rrfs_servidor.py requirements.txt modulos/tox_remoto.py modulos/firewall_ufw.py \
              modulos/rpc.py modulos/estado.py modulos/rede_wifi.py modulos/hardware_kernel.py \
              modulos/atualizacoes.py modulos/antivirus.py modulos/selinux.py modulos/config_io.py \
-             modulos/utils.py modulos/cripto_l2.py modulos/farol_lan.py modulos/arquivos.py modulos/servicos_sistema.py; do
+             modulos/utils.py modulos/cripto_l2.py modulos/farol_lan.py modulos/arquivos.py modulos/servicos_sistema.py modulos/disco_luks.py; do
         if [ ! -f "${SOURCE_DIR}/${f}" ]; then erro "Arquivo ausente no pacote: ${f}"; faltando=1; fi
     done
     [ "${faltando}" -eq 0 ]
@@ -227,7 +227,7 @@ verificar_dep_sistema() {
     # apparmor*: proteção de processos | udev: bloqueio USB/teclado/mouse/vídeo
     local pacotes=(python3 python3-pip python3-venv openssl ufw iproute2 curl iputils-ping
                    iptables procps logrotate ca-certificates network-manager wireless-tools
-                   needrestart apparmor apparmor-utils udev cron openssh-server)
+                   needrestart apparmor apparmor-utils udev cron openssh-server cryptsetup)
     local instalar=() pkg
     for pkg in "${pacotes[@]}"; do
         dpkg -s "${pkg}" >/dev/null 2>&1 || instalar+=("${pkg}")

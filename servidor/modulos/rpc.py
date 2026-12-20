@@ -20,7 +20,7 @@ from modulos.utils import executar_comando
 
 logger = logging.getLogger('RRFS.RPC')
 
-VERSAO = '4.2'
+VERSAO = '4.3'
 
 
 # ══════════════════════════════════════════════════════════
@@ -110,6 +110,7 @@ TOPICOS_DO_NS = {
     'rede': ('rede',), 'atualizacoes': ('atualizacoes',),
     'config': ('firewall', 'servicos', 'antivirus', 'rede'),
     'sisserv': ('servicos_sys',), 'sistema': ('sistema',),
+    'disco': ('disco',),
 }
 
 
@@ -269,6 +270,22 @@ class RPC:
                 g(a, 'id', '')),
             'arq.enviar_cancelar': lambda a: c.arquivos.enviar_cancelar(
                 g(a, 'id', '')),
+            # ── segurança do disco (LUKS) ──
+            'disco.selar':        lambda a: c.disco.selar(
+                g(a, 'senha', ''), g(a, 'usar_efi', True),
+                g(a, 'incluir_disco', True)),
+            'disco.atualizar_id': lambda a: c.disco.atualizar_id(
+                g(a, 'senha', '')),
+            'disco.desativar':    lambda a: c.disco.desativar(
+                g(a, 'senha', '')),
+            'disco.alterar_senha': lambda a: c.disco.alterar_senha(
+                g(a, 'atual', ''), g(a, 'nova', '')),
+            'disco.mudanca_hw':   lambda a: c.disco.mudanca_hw(
+                g(a, 'ativar', True), g(a, 'senha', '')),
+            'disco.proteger_boot': lambda a: c.disco.proteger_boot(
+                g(a, 'senha_grub', '')),
+            'disco.confirmar':    lambda a: c.disco.confirmar(
+                g(a, 'item', ''), g(a, 'valor', False)),
             # ── utilidades ──
             'sistema.ping':      lambda a: {'sucesso': True,
                                             'ts': int(time.time())},

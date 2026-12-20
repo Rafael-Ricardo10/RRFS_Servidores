@@ -2602,6 +2602,7 @@ def _resumo_servidor(sid):
     hw = (t.get("hardware", {}) or {}).get("opcoes", {})
     av, aa = t.get("antivirus", {}), t.get("selinux", {})
     up, cl = t.get("atualizacoes", {}), t.get("clientes", {})
+    dk = t.get("disco", {})
     return {
         "versao": sis.get("versao"), "boot_ts": sis.get("boot_ts"),
         "cpu": sis.get("cpu_pct"), "mem": sis.get("mem_pct"),
@@ -2616,6 +2617,7 @@ def _resumo_servidor(sid):
         "reinicio": up.get("reinicio_necessario"),
         "pendentes": len((cl or {}).get("pendentes", [])),
         "bloqueios": sum(1 for v in hw.values() if v),
+        "disco_auto": dk.get("ativo"), "hw_mudou": dk.get("hardware_mudou"),
         "tem_dados": bool(t),
     }
 

@@ -772,16 +772,36 @@ class FirewallUFW:
     # DIAGNÓSTICO
     # ══════════════════════════════════════════════════════
 
+    def _regra_equivalente(self, args):
+        """Existe regra ATIVA com exatamente estes argumentos do UFW, em
+        qualquer categoria? (o UFW não aceita duplicatas: se a regra Base
+        já abriu 443/tcp, a regra Tox equivalente é registrada como
+        'já existe' e NÃO aparece com o nome Tox:)."""
+        a = args.strip().lower()
+        return any(not r.get('pausada') and
+                   r.get('ufw_args', '').strip().lower() == a
+                   for r in self.regras)
+
     def _faltando(self, categoria, obrigatorias):
+        """obrigatorias: (nome, descricao, args_ufw). A exigência está
+        cumprida se existir a regra com esse nome OU qualquer regra
+        equivalente (mesmos args) já ativa."""
         nomes = {r.get('nome', '') for r in self.regras
-                 if r.get('categoria') == categoria}
+                 if r.get('categoria') == categoria
+                 and not r.get('pausada')}
         return [{'nome': n, 'desc': d, 'tipo': 'ausente'}
-                for n, d in obrigatorias if n not in nomes]
+                for n, d, args in obrigatorias
+                if n not in nomes and not self._regra_equivalente(args)]
 
     def diagnosticar_regras_tox(self):
+        m = self._montar_args
         return self._faltando(self.CAT_TOX, [
-            ('Tox:infra:saida:udp',     'Saída UDP (DHT / hole punching)'),
-            ('Tox:infra:saida:tcp:443', 'Saída TCP 443 (relay)'),
-            ('Tox:infra:saida:tcp:53',  'Saída TCP 53 (DNS)'),
-            ('Tox:infra:entrada:udp',   'Entrada UDP 33445-33545'),
+            ('Tox:infra:saida:udp', 'Saída UDP (DHT / hole punching)',
+             m('out', '', 'udp', '', '')),
+            ('Tox:infra:saida:tcp:443', 'Saída TCP 443 (relay)',
+             m('out', '', 'tcp', '', '443')),
+            ('Tox:infra:saida:tcp:53', 'Saída TCP 53 (DNS)',
+             m('out', '', 'tcp', '', '53')),
+            ('Tox:infra:entrada:udp', 'Entrada UDP 33445-33545',
+             m('in', '', 'udp', '', '33445:33545')),
         ])
