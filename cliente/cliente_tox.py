@@ -109,6 +109,24 @@ def _janela_e_sair():
     except Exception:
         pass
     icone = os.path.join(base, "static", "logo.png")
+
+    def _vigiar_pai():
+        """Se o cliente (processo pai) terminar por qualquer motivo, a
+        janela fecha junto, sem ficar órfã."""
+        import time as _t
+        pai = next((int(a.split("=", 1)[1]) for a in sys.argv
+                    if a.startswith("--pai=")), None)
+        while pai:
+            _t.sleep(2)
+            try:
+                os.kill(pai, 0)
+                if os.name != "nt" and os.getppid() != pai:
+                    break
+            except OSError:
+                break
+        os._exit(0)
+    import threading as _th
+    _th.Thread(target=_vigiar_pai, daemon=True).start()
     import webview
     webview.create_window(
         "RRFS Servidores", f"http://127.0.0.1:2100/admin?t={token}",
@@ -1248,6 +1266,7 @@ class GerenciadorTuneis:
     def __init__(self, notox, obter_numero_amigo):
         self.notox = notox
         self.obter_numero = obter_numero_amigo
+        self.ultimo_destino = {}     # service_id -> "host:porta" (servidor)
         self._filas = {}
         self._lock = threading.Lock()
 
@@ -1298,11 +1317,14 @@ class GerenciadorTuneis:
         if ev.get("tipo") != "tcp_aberto":
             self._remover(tid)
             return False, ev.get("mensagem") or "Servidor recusou o túnel"
+        self.ultimo_destino[service_id] = "%s:%s" % (
+            ev.get("host") or "?", ev.get("porta") or "?")
         return True, (tid, fila)
 
     def bombear(self, sock, tid, fila, numero):
         """Liga o socket local ao túnel (bloqueia até terminar)."""
         parar = threading.Event()
+        cont = {"up": 0, "down": 0, "motivo": "o aplicativo local fechou"}
 
         def ler_socket():
             try:
@@ -1310,6 +1332,10 @@ class GerenciadorTuneis:
                     d = sock.recv(TAM_BLOCO_TUNEL)
                     if not d:
                         break
+                    if cont["up"] == 0:
+                        cont["fp"] = "%d B sha1:%s" % (
+                            len(d), hashlib.sha1(d).hexdigest()[:8])
+                    cont["up"] += len(d)
                     self.notox.enviar(numero, {
                         "tipo": "tcp_dados", "id": tid,
                         "dados": base64.b64encode(d).decode("ascii")})
@@ -1329,12 +1355,24 @@ class GerenciadorTuneis:
                     continue
                 t = m.get("tipo")
                 if t == "tcp_dados":
-                    sock.sendall(base64.b64decode(m.get("dados", "")))
-                elif t in ("tcp_fechar", "tcp_erro", "tcp_fechar_local"):
+                    dados = base64.b64decode(m.get("dados", ""))
+                    sock.sendall(dados)
+                    cont["down"] += len(dados)
+                elif t == "tcp_fechar":
+                    cont["motivo"] = "o servidor/destino fechou"
                     break
-        except Exception:
-            pass
+                elif t == "tcp_erro":
+                    cont["motivo"] = "erro: %s" % m.get("mensagem")
+                    break
+                elif t == "tcp_fechar_local":
+                    break
+        except Exception as e:
+            cont["motivo"] = "erro local: %s" % e
         finally:
+            self.resumo = ("aplicativo→servidor %d B (1º bloco %s), "
+                           "servidor→aplicativo %d B; motivo: %s"
+                           % (cont["up"], cont.get("fp", "-"), cont["down"],
+                              cont["motivo"]))
             parar.set()
             try:
                 self.notox.enviar(numero, {"tipo": "tcp_fechar", "id": tid})
@@ -1359,6 +1397,9 @@ class ListenerPorta:
         self.notox = notox
         self.ok = False
         self.erro = ""
+        self.conexoes = 0          # conexões locais aceitas (diagnóstico)
+        self.ultimo_resumo = ""    # bytes/motivo do último túnel
+        self.ultimo_erro = ""      # última recusa do túnel (mensagem do servidor)
         self._parar = threading.Event()
         self._srv = None
 
@@ -1401,17 +1442,32 @@ class ListenerPorta:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
+            self.conexoes += 1
             numero = self.obter_numero()
             if numero is None or not self.notox.status_conexao_amigo(numero):
+                self.ultimo_erro = "Servidor offline"
+                log.warning("Porta %d: conexão local, mas o servidor está "
+                            "offline", self.porta)
                 conn.close()
                 return
+            t0 = time.time()
             ok, info = self.tuneis.abrir(self.sid, "porta")
             if not ok:
+                self.ultimo_erro = str(info)
                 log.warning("Túnel da porta %d recusado: %s", self.porta, info)
                 conn.close()
                 return
+            self.ultimo_erro = ""
+            dest = self.tuneis.ultimo_destino.get(self.sid, "?")
+            log.info("Túnel da porta %d aberto em %.1fs → o servidor "
+                     "conectou em %s (serviço %s)",
+                     self.porta, time.time() - t0, dest, self.sid)
             tid, fila = info
+            t1 = time.time()
             self.tuneis.bombear(conn, tid, fila, numero)
+            self.ultimo_resumo = self.tuneis.resumo
+            log.info("Túnel da porta %d encerrado após %.1fs: %s",
+                     self.porta, time.time() - t1, self.tuneis.resumo)
         except Exception:
             log.exception("erro no túnel da porta local")
             try:
@@ -1535,22 +1591,71 @@ def _bump_estado():
     _versao_estado["v"] += 1
 
 
+_l2_andamento = set()
+_l2_andamento_lock = threading.Lock()
+
+
 def _iniciar_l2_loop(numero):
-    """Handshake da camada 2 (repete até o servidor responder)."""
-    for _ in range(12):
-        l2 = notox.l2
-        if not l2 or l2.pronto(numero):
+    """Handshake da camada 2 (repete até o servidor responder). Só há
+    uma tentativa por servidor por vez."""
+    with _l2_andamento_lock:
+        if numero in _l2_andamento:
             return
-        if not notox.status_conexao_amigo(numero):
-            return
-        try:
-            notox.enviar(numero, l2.iniciar(numero))
-        except Exception as e:
-            log.debug("l2 iniciar: %s", e)
-        for _ in range(10):
-            time.sleep(0.5)
-            if l2.pronto(numero):
+        _l2_andamento.add(numero)
+    try:
+        for _ in range(40):
+            l2 = notox.l2
+            if not l2 or l2.pronto(numero):
                 return
+            if not notox.status_conexao_amigo(numero):
+                return
+            try:
+                notox.enviar(numero, l2.iniciar(numero))
+            except Exception as e:
+                log.debug("l2 iniciar: %s", e)
+            for _ in range(10):
+                time.sleep(0.5)
+                if l2.pronto(numero):
+                    return
+    finally:
+        with _l2_andamento_lock:
+            _l2_andamento.discard(numero)
+
+
+def _refazer_l2(numero):
+    """O servidor perdeu a sessão (reiniciou etc.): descarta a nossa e
+    negocia outra. Sem isso o cliente ficava 'conectado' sem dados."""
+    sid = _num2sid.get(numero)
+    if notox.l2.pronto(numero):
+        notox.l2.esquecer(numero)
+    if sid and sid in _srv_rt:
+        _srv_rt[sid]["seguro"] = False
+        _bump_estado()
+    threading.Thread(target=_iniciar_l2_loop, args=(numero,),
+                     daemon=True, name="L2").start()
+
+
+def _loop_l2_vigia():
+    """A cada 10 s: servidor conectado sem canal seguro -> negocia de
+    novo. A cada ~2 min com canal ok: 'sync' mínimo (só hashes) que
+    também revela sessão morta no servidor."""
+    n = 0
+    while True:
+        time.sleep(10)
+        n += 1
+        try:
+            for cs in list(config["servidores"] or []):
+                numero = cs.get("numero")
+                if numero is None or not notox.status_conexao_amigo(numero):
+                    continue
+                if not notox.l2.pronto(numero):
+                    threading.Thread(target=_iniciar_l2_loop,
+                                     args=(numero,), daemon=True,
+                                     name="L2").start()
+                elif n % 12 == 0:
+                    _enviar_sync(numero)
+        except Exception:
+            log.exception("l2_vigia")
 
 
 def _enviar_sync(numero):
@@ -1630,6 +1735,8 @@ def chamar_rpc(cmd, args=None, timeout=60, sid=None):
             return {"sucesso": False, "erro": "Tempo esgotado."}
         return pend["resp"] or {"sucesso": False, "erro": "Sem resposta."}
     except Exception as e:
+        if "Canal seguro" in str(e) or "camada 2" in str(e):
+            _refazer_l2(numero)
         return {"sucesso": False, "erro": str(e)}
     finally:
         _rpc_pend.pop(rid, None)
@@ -1728,8 +1835,7 @@ def _on_mensagem(numero, msg):
                          daemon=True, name="Dica").start()
         _bump_estado()
     elif tipo == "l2_refazer":
-        threading.Thread(target=_iniciar_l2_loop, args=(numero,),
-                         daemon=True, name="L2").start()
+        _refazer_l2(numero)
     elif tipo == "dica_rede":
         _receber_dica_rede(msg)
     elif tipo == "lista_servicos":          # servidores antigos
@@ -2479,6 +2585,10 @@ def _liberados():
             d["porta_local_ok"] = bool(lis and lis.ok)
             d["porta_local_erro"] = (lis.erro if lis and lis.erro
                                      else "Abrindo porta local…")
+            d["conexoes"] = lis.conexoes if lis else 0
+            d["ultimo_resumo"] = lis.ultimo_resumo if lis else ""
+            d["destino"] = tuneis.ultimo_destino.get(d.get("id"), "")
+            d["ultimo_erro"] = lis.ultimo_erro if lis else ""
         saida.append(d)
     return saida
 
@@ -2895,6 +3005,32 @@ def api_admin_abrir_url():
     return jsonify({"sucesso": True})
 
 
+@app.route("/api/admin/testar_tunel", methods=["POST"])
+def api_admin_testar_tunel():
+    """Abre e fecha um túnel de teste: mostra, com a mensagem do próprio
+    servidor, onde a conexão falha (destino, firewall, serviço desligado)."""
+    d = request.get_json(force=True, silent=True) or {}
+    sid_serv = str(d.get("id", ""))
+    numero = config["numero_amigo_servidor"]
+    t0 = time.time()
+    ok, info = tuneis.abrir(sid_serv, "porta", espera=20)
+    if not ok:
+        log.warning("Teste de túnel %s: %s", sid_serv, info)
+        return jsonify({"sucesso": False, "erro": str(info)})
+    tid, _fila = info
+    destino = tuneis.ultimo_destino.get(sid_serv, "?")
+    try:
+        notox.enviar(numero, {"tipo": "tcp_fechar", "id": tid})
+    except Exception:
+        pass
+    tuneis._remover(tid)
+    msg = ("Túnel OK em %.1f s: o servidor conectou em %s. Se o aplicativo "
+           "ainda não conecta, o problema está no próprio equipamento "
+           "(serviço/porta/permissão do IP do servidor)."
+           % (time.time() - t0, destino))
+    return jsonify({"sucesso": True, "mensagem": msg})
+
+
 @app.route("/api/admin/parear", methods=["POST"])
 def api_admin_parear():
     d = request.get_json(force=True, silent=True) or {}
@@ -3036,7 +3172,8 @@ def _abrir_painel(icon=None, item=None):
             import subprocess as sp
             logf = open(ARQ_JANELA_LOG, "ab")
             _proc_janela = sp.Popen(
-                [sys.executable, os.path.abspath(__file__), "--janela"],
+                [sys.executable, os.path.abspath(__file__), "--janela",
+                 f"--pai={os.getpid()}"],
                 stdout=logf, stderr=logf)
             threading.Thread(target=_vigiar_janela, args=(_proc_janela,),
                              daemon=True, name="VigiaJanela").start()
@@ -3063,9 +3200,23 @@ def _abrir_servicos(icon=None, item=None):
     webbrowser.open(f"http://127.0.0.1:{PORTA_LOCAL}/")
 
 
+def _fechar_janela():
+    p = _proc_janela
+    if p is not None and p.poll() is None:
+        try:
+            p.terminate()
+            p.wait(3)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+
 def _sair(icon=None, item=None):
     log.info("Encerrando cliente (bandeja)")
     try:
+        _fechar_janela()
         notox.parar()
     finally:
         if _tray_icon is not None:
@@ -3122,6 +3273,7 @@ def main():
 
     threading.Thread(target=_loop_rota, name="Rota", daemon=True).start()
     threading.Thread(target=_loop_farol, name="Farol", daemon=True).start()
+    threading.Thread(target=_loop_l2_vigia, name="L2Vigia", daemon=True).start()
     threading.Thread(target=_loop_bootstrap_periodico, name="BootstrapLoop", daemon=True).start()
 
     numero = config["numero_amigo_servidor"]

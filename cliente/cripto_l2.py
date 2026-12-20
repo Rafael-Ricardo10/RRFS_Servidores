@@ -28,7 +28,7 @@ Handshake (1 ida e volta, a cada conexão):
 Quadros (viajam dentro do Tox, antes da fragmentação):
     0x00 | JSON                      (só hs1 / hs2 / hs_pedir)
     0x01 | ctr(8) | AEAD(corpo)       corpo = flag(1) | JSON [zlib se flag=1]
-  Contador estritamente crescente por direção (anti-replay); nonce =
+  Contador por direção com janela anti-replay (aceita fora de ordem); nonce =
   0000 | ctr. Compressão zlib só quando compensa (nunca em dados já
   comprimidos); o conteúdo é sempre autenticado antes de descomprimir.
 """
@@ -41,6 +41,7 @@ import hmac
 import struct
 import hashlib
 import threading
+import logging
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import (
@@ -50,7 +51,21 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 CK0 = hashlib.sha512(b'RRFS-L2-v1').digest()[:32]
 INFO = b'RRFS-L2-v1'
+log_tunel = logging.getLogger('RRFS.Tunel')
+_ult_aviso = {}
+
+
+def _aviso(motivo, numero):
+    """Descartes viram linha no log (no máx. 1 a cada 5 s por motivo)."""
+    agora = time.time()
+    if agora - _ult_aviso.get(motivo, 0) > 5:
+        _ult_aviso[motivo] = agora
+        log_tunel.info(f"camada 2: quadro descartado ({motivo}) do par "
+                       f"{numero}")
+
+
 MAX_CTR = 1 << 48
+JANELA = 1 << 16          # tolerância de reordenação (anti-replay)
 LIMITE_DESCOMPRESSAO = 64 * 1024 * 1024
 RAW = serialization.Encoding.Raw, serialization.PublicFormat.Raw
 
@@ -142,8 +157,23 @@ class _Sessao:
         self.env = ChaCha20Poly1305(k_envio)
         self.rec = ChaCha20Poly1305(k_recebe)
         self.ctr_env = 0
-        self.ctr_rec = -1
+        self.maximo = -1            # maior contador recebido
+        self.vistos = set()         # contadores já aceitos (janela)
         self.lock = threading.Lock()
+
+    def repetido(self, ctr):
+        """Janela deslizante (como IPsec/DTLS): mensagens de threads
+        diferentes chegam FORA DE ORDEM e são válidas; só duplicatas e
+        contadores muito antigos são recusados."""
+        return ctr in self.vistos or ctr + JANELA <= self.maximo
+
+    def registrar(self, ctr):
+        self.vistos.add(ctr)
+        if ctr > self.maximo:
+            self.maximo = ctr
+        if len(self.vistos) > 2 * JANELA:
+            corte = self.maximo - JANELA
+            self.vistos = {c for c in self.vistos if c > corte}
 
 
 class CamadaL2:
@@ -284,11 +314,19 @@ class CamadaL2:
                 return None, None
             ctr = struct.unpack('>Q', bruto[1:9])[0]
             with s.lock:
-                if ctr <= s.ctr_rec:
-                    return None, None            # replay
+                if s.repetido(ctr):
+                    _aviso('duplicado/antigo', numero)
+                    return None, None            # replay / duplicata
+            try:
                 pt = s.rec.decrypt(_nonce(ctr), bruto[9:],
                                    b'RRFS' + struct.pack('>Q', ctr))
-                s.ctr_rec = ctr
+            except Exception:
+                _aviso('falha de autenticação', numero)
+                return None, None
+            with s.lock:                         # só após autenticar
+                if s.repetido(ctr):
+                    return None, None
+                s.registrar(ctr)
             flag, corpo = pt[:1], pt[1:]
             if flag == b'\x01':
                 d = zlib.decompressobj()

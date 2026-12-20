@@ -149,6 +149,20 @@ function tFirewall(){
 /* ═════ SERVIÇOS TOX (criar / editar) ═════ */
 let SV={edit:null};
 const PORTA_PADRAO={http:80,ssh:22,tcp:''};
+const MODELOS={vnc:{nome:'VNC',tipo:'tcp',porta:5900,dica:'Aponte o cliente VNC para 127.0.0.1:porta'},
+ novnc:{nome:'noVNC (web)',tipo:'http',esq:'http',porta:6080},
+ rdp:{nome:'Área de trabalho remota (RDP)',tipo:'tcp',porta:3389,pc:13389},
+ winbox:{nome:'Winbox (MikroTik)',tipo:'tcp',porta:8291},
+ ssh2:{nome:'SSH extra',tipo:'tcp',porta:22,pc:10022},
+ http:{nome:'Site (HTTP)',tipo:'http',esq:'http',porta:80},
+ https:{nome:'Site (HTTPS)',tipo:'http',esq:'https',porta:443},
+ rtsp:{nome:'Câmera (RTSP)',tipo:'tcp',porta:554,pc:10554},
+ smb:{nome:'Compartilhamento (SMB)',tipo:'tcp',porta:445,pc:10445}};
+function aplicarModelo(k){const m=MODELOS[k];if(!m)return;
+  if(!val('sv_nome').trim())$('#sv_nome').value=m.nome;
+  $('#sv_tipo').value=m.tipo;if(m.esq)$('#sv_esq').value=m.esq;$('#sv_porta').value=m.porta;
+  $('#sv_ext').checked=m.tipo==='tcp';$('#sv_pc').value=m.pc||'';svForm();
+  if(m.dica)toast(m.dica,'s')}
 function tServicos(){
   const sv=(S.servicos||{}).servicos||[];
   const ifs=((S.firewall||{}).interfaces||[]).filter(i=>i.nome&&i.nome!=='lo');
@@ -156,7 +170,7 @@ function tServicos(){
   if(SV.edit&&!e)SV.edit=null;
   const b=e&&e.builtin;
   const ifsel=e?e.interface:'localhost';
-  const opcoesIf=['<option value="localhost">localhost (este servidor)</option>'].concat(ifs.map(i=>`<option value="${esc(i.nome)}" ${i.nome===ifsel?'selected':''}>${esc(i.label||i.nome)}</option>`));
+  const opcoesIf=['<option value="localhost">Neste próprio servidor (localhost)</option>'].concat(ifs.map(i=>`<option value="${esc(i.nome)}" ${i.nome===ifsel?'selected':''}>Outro equipamento da rede, via ${esc(i.label||i.nome)}</option>`));
   if(e&&ifsel!=='localhost'&&!ifs.some(i=>i.nome===ifsel))opcoesIf.push(`<option value="${esc(ifsel)}" selected>${esc(ifsel)}</option>`);
   const lin=sv.map(s=>`<tr><td>${esc(s.nome)}${s.builtin?' <span class="mu">(padrão)</span>':''}</td><td>${esc(s.tipo)}${s.porta_externa?' · porta no PC '+esc(s.porta_cliente||'?'):''}</td>
    <td>${esc(s.host)}:${esc(s.porta)}</td><td>${s.ativo?'<span class="ok">ligado</span>':'<span class="mu">desligado</span>'}</td><td class="mu">${esc(s.comentario||'')}</td>
@@ -164,17 +178,18 @@ function tServicos(){
    ${s.builtin?'':`<button class="d" data-act="sv_rem" data-id="${esc(s.id)}">Remover</button>`}</td></tr>`).join('');
   return `<div class="card"><h3>${e?'Editar serviço: '+esc(e.nome):'Novo serviço (acessível pelo Tox)'}</h3>
    ${b?'<p class="mu">Serviço padrão: aqui você só altera o comentário e a <b>porta externa</b>.</p>':''}
+   ${e?'':`<div class="row"><label class="cp">Modelo pronto (opcional)<select id="sv_modelo"><option value="">— escolher —</option><option value="vnc">VNC (TCP 5900)</option><option value="novnc">noVNC (página web 6080)</option><option value="rdp">Área de trabalho remota RDP (3389)</option><option value="winbox">Winbox / MikroTik (8291)</option><option value="http">Site HTTP (80)</option><option value="https">Site HTTPS (443)</option><option value="ssh2">SSH extra (22)</option><option value="rtsp">Câmera RTSP (554)</option><option value="smb">Compartilhamento SMB (445)</option></select></label></div>`}
    <div class="row">
     <label class="cp">Nome<input id="sv_nome" type="text" value="${esc(e?e.nome:'')}" ${b?'disabled':''}></label>
     <label class="cp">Tipo<select id="sv_tipo" ${e?'disabled':''}>${['http','ssh','tcp'].map(t=>`<option value="${t}" ${e&&e.tipo===t?'selected':''}>${{http:'Página web (HTTP/HTTPS)',ssh:'SSH (terminal)',tcp:'Porta TCP (Winbox, RDP, etc.)'}[t]}</option>`).join('')}</select></label>
     <label class="cp" id="sv_r_esq">Protocolo da página<select id="sv_esq"><option ${e&&e.esquema==='http'?'selected':''}>http</option><option ${e&&e.esquema==='https'?'selected':''}>https</option></select></label>
     <label class="cp">Porta do serviço no servidor<input id="sv_porta" type="number" min="1" max="65535" value="${e?esc(e.porta):''}" placeholder="ex.: 8291" ${b?'disabled':''}></label>
     <label class="cp">Onde o serviço está<select id="sv_if" ${b?'disabled':''}>${opcoesIf.join('')}</select></label>
-    <label class="cp" id="sv_r_ip">IP de destino (ex.: o MikroTik 192.168.88.1)<input id="sv_ip" type="text" value="${e&&e.interface!=='localhost'?esc(e.host):''}" placeholder="vazio = IP da interface" ${b?'disabled':''}></label>
+    <label class="cp" id="sv_r_ip">IP do equipamento (ex.: o MikroTik 192.168.88.1)<input id="sv_ip" type="text" value="${e&&e.interface!=='localhost'?esc(e.host):''}" placeholder="vazio = IP da interface" ${b?'disabled':''}></label>
     <label class="cp">Comentário<input id="sv_com" type="text" value="${esc(e?e.comentario:'')}"></label>
    </div>
    <div class="row"><label><input id="sv_ext" type="checkbox" ${e&&e.porta_externa?'checked':''}> Abrir <b>porta externa</b> no meu PC (127.0.0.1)</label>
-    <label class="cp" id="sv_r_pc">Porta no meu PC<input id="sv_pc" type="number" min="1" max="65535" value="${e&&e.porta_cliente?esc(e.porta_cliente):''}" placeholder="vazio = mesma porta do serviço"></label></div>
+    <label class="cp" id="sv_r_pc">Porta no meu PC<input id="sv_pc" type="number" min="1" max="65535" value="${e&&e.porta_cliente?esc(e.porta_cliente):''}" placeholder="vazio = automática (portas abaixo de 1024 usam 10000+porta)"></label></div>
    <div class="row">${e?'':'<label><input id="sv_ligar" type="checkbox" checked> Ligar agora</label>'}
     <button class="p" data-act="sv_salvar">${e?'Salvar alterações':'Adicionar'}</button>${e?'<button data-act="sv_cancel">Cancelar</button>':''}
     ${e?'':'<button data-act="sv_portas">Descobrir portas abertas no servidor</button>'}</div><div id="sv_res" class="mu"></div></div>
@@ -195,9 +210,11 @@ async function svSalvar(){
   if(!b){if(!nome)return toast('Informe o nome do serviço','e');
     if(!(porta>=1&&porta<=65535))return toast('Porta do serviço inválida (1 a 65535)','e')}
   if(ext&&pc!==null&&!(pc>=1&&pc<=65535))return toast('Porta no PC inválida (1 a 65535)','e');
+  let pc2=pc;
+  if(ext&&pc===null&&porta>0&&porta<1024&&!b){pc2=10000+porta;toast('Porta '+porta+' exige privilégio no seu PC; usando '+pc2+' (127.0.0.1:'+pc2+').','s')}
   const ifc=val('sv_if');
   const args={nome,tipo:t,esquema:val('sv_esq'),porta:porta||0,interface:ifc,ip_destino_custom:ifc==='localhost'?'':val('sv_ip').trim(),
-    comentario:val('sv_com'),porta_externa:ext,porta_cliente:ext?pc:null};
+    comentario:val('sv_com'),porta_externa:ext,porta_cliente:ext?pc2:null};
   let r;
   if(e)r=await rpc('tox.servicos.editar',Object.assign({id:e},args));
   else{r=await rpc('tox.servicos.adicionar',args);
@@ -331,7 +348,8 @@ function tServidores(){
 function tLiberados(){
   const lib=META.liberados||[];
   const lin=lib.map(s=>{
-    const ext=s.porta_externa?(s.porta_local_ok?`<span class="ok">porta aberta</span> <code>127.0.0.1:${esc(s.porta_cliente)}</code> <button data-act="copiar" data-v="127.0.0.1:${esc(s.porta_cliente)}">Copiar</button>`
+    const ext=s.porta_externa?(s.porta_local_ok?`<span class="ok">porta aberta</span> <code>127.0.0.1:${esc(s.porta_cliente)}</code> <button data-act="copiar" data-v="127.0.0.1:${esc(s.porta_cliente)}">Copiar</button> <button data-act="tun_test" data-id="${esc(s.id)}">Testar túnel</button>
+       <div class="mu" style="font-size:12px">destino real: <code>${esc(s.destino||'—')}</code> · conexões recebidas: ${s.conexoes||0}${s.ultimo_resumo?` · último túnel: ${esc(s.ultimo_resumo)}`:''}${s.ultimo_erro?` · <span class="er">última falha: ${esc(s.ultimo_erro)}</span>`:''}</div>`
        :`<span class="er">${esc(s.porta_local_erro||'fechada')}</span>`):'<span class="mu">—</span>';
     let abrir='';
     if(s.tipo==='http')abrir=`<button class="p" data-act="abrir_url" data-u="${esc(s.url)}">Abrir no navegador</button>`;
@@ -341,7 +359,8 @@ function tLiberados(){
   return `<div class="card"><h3>Serviços liberados pelo administrador</h3>
    <p class="mu">Tudo passa pelo túnel Tox (2 camadas de criptografia). Exemplo: libere a porta do Winbox no servidor e conecte seu Winbox em <code>127.0.0.1:porta</code>.</p>
    <table><tr><th>Serviço</th><th>Tipo</th><th>Estado</th><th>Porta externa (neste PC)</th><th></th></tr>${lin||'<tr><td class="mu" colspan="5">Nenhum serviço ativo. Crie em Serviços (aba "Serviços Tox").</td></tr>'}</table>
-   <div class="row"><button data-act="abrir_url" data-u="http://127.0.0.1:2100/">Abrir painel completo (navegador)</button></div></div>`}
+   <div class="row"><button data-act="abrir_url" data-u="http://127.0.0.1:2100/">Abrir painel completo (navegador)</button></div>
+   <p class="mu">O aplicativo não conecta (ex.: Winbox)? Clique em <b>Testar túnel</b>: a mensagem mostra onde falha. Se o teste passar, confira no equipamento se o serviço permite o <b>IP do servidor</b> (ex.: MikroTik → IP → Services → winbox → Available From) e se o firewall dele não bloqueia a porta.</p></div>`}
 
 /* ═════ SERVIÇOS DO SISTEMA (systemd) ═════ */
 let SSF={q:'',est:'todos'};
@@ -363,14 +382,14 @@ function tSisserv(){
    <div style="overflow:auto"><table><tr><th>Serviço</th><th>Estado</th><th>Boot</th><th></th></tr>${lin}</table></div></div>`}
 document.addEventListener('input',e=>{
   if(e.target.id==='ss_q'){SSF.q=e.target.value;const p=e.target.selectionStart;$('#conteudo').innerHTML=tSisserv();const n=$('#ss_q');n.focus();n.setSelectionRange(p,p);$('#ss_est').value=SSF.est}});
-document.addEventListener('change',e=>{if(['sv_tipo','sv_if','sv_ext'].includes(e.target.id))svForm();if(e.target.id==='ss_est'){SSF.est=e.target.value;$('#conteudo').innerHTML=tSisserv();$('#ss_est').value=SSF.est}});
+document.addEventListener('change',e=>{if(e.target.id==='sv_modelo'){aplicarModelo(e.target.value);e.target.value=''}if(['sv_tipo','sv_if','sv_ext'].includes(e.target.id))svForm();if(e.target.id==='ss_est'){SSF.est=e.target.value;$('#conteudo').innerHTML=tSisserv();$('#ss_est').value=SSF.est}});
 
 /* ═════ LOGS ═════ */
 let LOGT=null;
 function tLogs(){
   const un=((S.servicos_sys||{}).servicos||[]).map(s=>`<option value="${esc(s.n)}">`).join('');
   return `<div class="card"><h3>Logs do servidor</h3><div class="row">
-   <select id="lg_fonte"><option value="sistema">Sistema (tudo)</option><option value="servico">Um serviço</option><option value="kernel">Kernel</option><option value="auth">Acessos (ssh/sudo/su)</option><option value="rrfs">Erros do RRFS</option></select>
+   <select id="lg_fonte"><option value="sistema">Sistema (tudo)</option><option value="servico">Um serviço</option><option value="kernel">Kernel</option><option value="auth">Acessos (ssh/sudo/su)</option><option value="rrfs">Erros do RRFS</option><option value="tuneis">Túneis TCP (Winbox, VNC…)</option></select>
    <input id="lg_un" type="text" list="lg_lista" placeholder="serviço (ex.: ssh)" style="width:170px"><datalist id="lg_lista">${un}</datalist>
    <select id="lg_pri"><option value="">Todos os níveis</option><option value="err">Só erros</option><option value="warning">Avisos+</option><option value="info">Info+</option></select>
    <input id="lg_busca" type="text" placeholder="Filtrar texto…"><select id="lg_n"><option>200</option><option>500</option><option>1000</option><option>2000</option></select>
@@ -456,6 +475,7 @@ async function acaoExtra(a,d){
   case 'idrrfs':{const r=await rpc('clientes.id_rrfs');if(r.id){$('#idrrfs_box').textContent=r.id;$('#idrrfs_box').dataset.v=r.id}return true}
   case 'idrrfs_copiar':{const v=$('#idrrfs_box').dataset.v;if(v){navigator.clipboard&&navigator.clipboard.writeText(v);toast('ID RRFS copiado','s')}return true}
   case 'parear':{const r=await (await fetch('/api/admin/parear',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:$('#parear_id').value})})).json();toast(r.sucesso?r.mensagem:r.erro,r.sucesso?'s':'e');if(r.sucesso){$('#parear_id').value='';V=-1;ABA='servidores'}return true}
+  case 'tun_test':{toast('Testando o túnel…');const r=await (await fetch('/api/admin/testar_tunel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:d.id})})).json();toast(r.sucesso?r.mensagem:('Falha no túnel: '+r.erro),r.sucesso?'s':'e');return true}
   case 'copiar':navigator.clipboard&&navigator.clipboard.writeText(d.v);toast('Copiado','s');return true;
   case 'abrir_url':{const r=await (await fetch('/api/admin/abrir_url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:d.u})})).json();if(!r.sucesso)toast(r.erro,'e');return true}
   case 'ss':{if((d.a==='parar'||d.a==='desativar')&&!ask(d.a+' '+d.n+'?'))return true;await rpc('sisserv.acao',{nome:d.n,acao:d.a});return true}

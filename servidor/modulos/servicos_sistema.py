@@ -112,9 +112,10 @@ class ServicosSistema:
             linhas = max(10, min(int(linhas or 200), 2000))
         except (TypeError, ValueError):
             linhas = 200
-        if fonte == 'rrfs':
+        if fonte in ('rrfs', 'tuneis'):
             caminho = os.path.join(self.base_dir, 'dados', 'logs',
-                                   'erros.log')
+                                   'erros.log' if fonte == 'rrfs'
+                                   else 'tuneis.log')
             try:
                 with open(caminho, 'r', errors='replace') as f:
                     txt = f.read()[-MAX_LOG_BYTES:]

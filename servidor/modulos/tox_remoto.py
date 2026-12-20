@@ -75,6 +75,7 @@ import os
 import re
 import ssl
 import json
+import hashlib
 import math
 import time
 import uuid
@@ -106,6 +107,7 @@ except ImportError:
     PARAMIKO_OK = False
 
 logger = logging.getLogger('RRFS.Tox')
+log_tunel = logging.getLogger('RRFS.Tunel')   # dados/logs/tuneis.log
 
 # ── constantes do protocolo ────────────────────────────────
 TOX_ADDRESS_SIZE        = 38
@@ -1527,6 +1529,22 @@ class ToxManager:
         self._salvar()
         self._avisar('clientes')
 
+    def _pedir_handshake(self, numero):
+        """Cliente (re)conectou: se ainda não há canal seguro, avisa em
+        claro para ele refazer o handshake (cobre cliente que perdeu o
+        evento de desconexão, p.ex. depois de o servidor reiniciar)."""
+        try:
+            for _ in range(3):
+                time.sleep(2.0)
+                no = self._no
+                if (no is None or no.l2.pronto(numero)
+                        or no._amigos.get(numero, {}).get('status', 0) == 0):
+                    return
+                no.enviar(numero, b'\x00' + json.dumps(
+                    {'tipo': 'hs_pedir'}).encode())
+        except Exception as e:
+            logger.error(f"tox _pedir_handshake: {e}")
+
     def _l2_autorizar(self, numero, pub_cliente):
         """Camada 2: só cliente autorizado; a chave L2 dele é fixada no
         primeiro handshake e depois NÃO pode mudar."""
@@ -1807,6 +1825,9 @@ class ToxManager:
         self._avisar('clientes')
         if status == 0 and self._no and self._no.l2:
             self._no.l2.esquecer(numero)
+        elif status != 0 and self._no:
+            threading.Thread(target=self._pedir_handshake, args=(numero,),
+                             daemon=True, name='Tox-HS').start()
         if status != 0:
             threading.Thread(target=self._enviar_dica_rede,
                              args=(numero,), daemon=True,
@@ -2493,6 +2514,9 @@ class ToxManager:
                 reg = self._tcp.get((numero, msg.get('id')))
                 if reg:
                     reg['fila'].put(base64.b64decode(msg.get('dados', '')))
+                else:
+                    log_tunel.info("tcp_dados recebido para túnel "
+                                   "inexistente/encerrado (descartado)")
             elif tipo == 'tcp_fechar':
                 self._fechar_tcp((numero, msg.get('id')))
             elif tipo == 'ssh_abrir':
@@ -2679,12 +2703,16 @@ class ToxManager:
     def _processar_tcp(self, numero, tid, srv, modo, msg, reg):
         chave = (numero, tid)
         s = None
+        host = ''
+        t0 = time.time()
+        cont = {'up': 0, 'down': 0, 'motivo': 'cliente fechou'}
 
         def enviar(tipo, **campos):
             self._enviar(numero, {'tipo': tipo, 'id': tid, **campos},
                          cancelado=reg['parar'])
 
         def enviar_erro(txt):
+            logger.error(f"tox túnel '{srv.get('nome')}': {txt}")
             try:
                 self._enviar(numero, {'tipo': 'tcp_erro', 'id': tid,
                                       'mensagem': txt})
@@ -2709,6 +2737,8 @@ class ToxManager:
                             f"{srv['porta']}: {e}")
                 return
             reg['sock'] = s
+            log_tunel.info(f"'{srv.get('nome')}' conectou em {host}:"
+                           f"{srv['porta']} (modo {modo})")
             if reg['parar'].is_set():
                 return
 
@@ -2732,6 +2762,12 @@ class ToxManager:
                         if d is None:
                             break
                         sock.sendall(d)
+                        if cont['up'] == 0:
+                            log_tunel.info(
+                                f"'{srv.get('nome')}' 1º bloco cliente→"
+                                f"destino entregue: {len(d)} B sha1:"
+                                f"{hashlib.sha1(d).hexdigest()[:8]}")
+                        cont['up'] += len(d)
                 except Exception:
                     pass
                 finally:
@@ -2744,20 +2780,28 @@ class ToxManager:
             threading.Thread(target=escrever, daemon=True,
                              name='Tox-TCP-W').start()
 
-            enviar('tcp_aberto')
+            enviar('tcp_aberto', host=host, porta=int(srv['porta']))
 
             while not reg['parar'].is_set():
                 d = sock.recv(TAM_BLOCO_TUNEL)
                 if not d:
+                    cont['motivo'] = 'o DESTINO fechou a conexão'
                     break
+                cont['down'] += len(d)
                 enviar('tcp_dados',
                        dados=base64.b64encode(d).decode())
         except Exception as e:
+            cont['motivo'] = f'erro: {e}'
             if not reg['parar'].is_set():
                 logger.error(f"tox túnel {srv.get('nome')}: {e}")
                 enviar_erro(f'Erro no túnel: {e}')
         finally:
             reg['parar'].set()
+            log_tunel.info(
+                f"'{srv.get('nome')}' {host}:{srv.get('porta')} encerrado "
+                f"após {time.time() - t0:.1f}s: cliente→destino "
+                f"{cont['up']} B, destino→cliente {cont['down']} B; "
+                f"motivo: {cont['motivo']}")
             try:
                 reg['fila'].put_nowait(None)
             except Exception:

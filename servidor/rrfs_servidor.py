@@ -43,6 +43,18 @@ _root.setLevel(logging.ERROR)
 _root.handlers = [_fh]
 logger = logging.getLogger('RRFS')
 
+# log próprio dos túneis TCP (diagnóstico de Winbox, VNC, RDP...)
+import logging.handlers as _lh
+_ft = _lh.RotatingFileHandler(os.path.join(LOGS_DIR, 'tuneis.log'),
+                              maxBytes=400_000, backupCount=2,
+                              encoding='utf-8')
+_ft.setFormatter(logging.Formatter('[%(asctime)s] %(message)s',
+                                   datefmt='%d/%m %H:%M:%S'))
+_lt = logging.getLogger('RRFS.Tunel')
+_lt.setLevel(logging.INFO)
+_lt.addHandler(_ft)
+_lt.propagate = False
+
 sys.path.insert(0, BASE_DIR)
 from modulos.firewall_ufw import FirewallUFW          # noqa: E402
 from modulos.tox_remoto import ToxManager              # noqa: E402
