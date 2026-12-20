@@ -310,15 +310,27 @@ function tSistema(){
    <p class="mu">Senhas de Wi-Fi, identidade Tox e chaves de clientes nunca são exportadas.</p></div>`}
 
 /* ═════ v4.3: DISCO (LUKS) ═════ */
+const NIVCOR={forte:'ok',boa:'ok',media:'wa',fraca:'er',manual:'mu'};
+function cartaoSeguranca(sg,viol){
+  if(!sg)return '';
+  const c=NIVCOR[sg.nivel]||'mu';
+  const passos=(sg.proximos_passos||[]).map(x=>`<li>${esc(x)}</li>`).join('');
+  return `<div class="card" style="border-color:var(--${c==='ok'?'ok':c==='er'?'er':'wa'})"><h3>Nível de segurança do host</h3>
+   <div style="font-size:17px"><b class="${c}">${esc(sg.rotulo)}</b></div>
+   <div style="margin-top:6px">Boot: <b>${esc(sg.rotulo_modo)}</b> · TPM 2.0: ${sg.tpm_presente?(sg.tpm_ativo?'<b class="ok">em uso</b> <span class="mu">('+esc(sg.tpm_pcrs)+')</span>':'<span class="wa">detectado, não usado</span>'):'<span class="mu">não encontrado</span>'} · Secure Boot: ${sg.secureboot?'<span class="ok">ligado</span>':'<span class="mu">desligado/indisponível</span>'}</div>
+   ${(sg.detalhes||[]).map(x=>`<div class="mu">${esc(x)}</div>`).join('')}
+   ${viol?`<div class="er" style="margin-top:6px">⚠️ ${esc(typeof viol==='string'?viol:JSON.stringify(viol))}</div>`:''}
+   ${passos?`<div style="margin-top:6px">Para melhorar:<ul style="margin:4px 0 0 18px">${passos}</ul></div>`:''}</div>`}
 function tDisco(){
   const d=S.disco||{};
-  if(!d.luks)return `<div class="card"><h3>Disco (LUKS)</h3>A raiz deste servidor <b>não está em um disco LUKS</b> (ou o /etc/crypttab não a descreve). Nada para configurar aqui.${d.eventos&&d.eventos.length?`<pre>${esc(d.eventos.join('\n'))}</pre>`:''}</div>`;
+  if(!d.luks)return cartaoSeguranca(d.seguranca,d.violacao)+`<div class="card"><h3>Disco (LUKS)</h3>A raiz deste servidor <b>não está em um disco LUKS</b> (ou o /etc/crypttab não a descreve). Nada para configurar aqui.${d.eventos&&d.eventos.length?`<pre>${esc(d.eventos.join('\n'))}</pre>`:''}</div>`;
   const av=d.avaliacao||{itens:[],bits:0,forca:'fraca'};
   const cor={forte:'ok',media:'wa',fraca:'er'}[av.forca];
   const linhas=av.itens.map(i=>`<tr><td>${esc(i.campo)}</td><td class="mu">${esc(i.valor)}</td><td>${i.valido?'<span class="ok">ok</span>':'<span class="mu">genérico/vazio</span>'}</td><td>${i.bits?i.bits+' bits':'<span class="mu">identifica, não é segredo</span>'}</td></tr>`).join('');
   const b=d.boot||{};
   const chk=(v,t)=>`<span class="${v?'ok':'er'}">${v?'✓':'✗'} ${t}</span>`;
   return `
+  ${cartaoSeguranca(d.seguranca,d.violacao)}
   ${d.hardware_mudou?`<div class="card" style="border-color:var(--er)">⚠️ <b>O hardware mudou</b> (ID selado <code>${esc(d.id_selado)}</code> ≠ atual <code>${esc(d.id_atual)}</code>). No próximo reinício o servidor <b>pedirá a senha do LUKS</b>. Para voltar ao automático, use <b>Atualizar ID digital</b> abaixo.</div>`:''}
   <div class="card"><h3>Estado</h3>
    Disco: <code>${esc(d.dispositivo)}</code> (LUKS${esc(d.versao||'')}) · boot ${d.uefi?'UEFI (NVRAM disponível)':'<span class="wa">BIOS legado (sem NVRAM)</span>'}<br>
@@ -334,9 +346,10 @@ function tDisco(){
    <button data-act="dk_trocar">Alterar senha do LUKS</button></div>
    <p class="mu">A senha nunca fica guardada. Trocar a senha <b>não afeta</b> o desbloqueio automático (ele usa um slot separado).</p></div>
 
-  <div class="card"><h3>Desbloqueio automático (sem TPM)</h3>
-   <p class="mu">A chave é <b>derivada</b> do hardware (IDs da placa/sistema + serial do disco + um segredo de 256 bits gravado na <b>NVRAM da placa-mãe</b>, que não está no disco). Se o hardware for outro, o LUKS recusa e o boot <b>pede a senha</b>. A senha original continua valendo.</p>
+  <div class="card"><h3>Desbloqueio automático</h3>
+   <p class="mu">A chave é <b>derivada</b> do hardware (IDs da placa/sistema + serial do disco + um segredo de 256 bits gravado na <b>NVRAM da placa-mãe</b>, que não está no disco). Se o hardware for outro, o LUKS recusa e o boot <b>pede a senha</b>. Se houver <b>TPM 2.0</b>, o sistema o detecta (instala o <code>tpm2-tools</code> sozinho) e sela um segundo segredo nele, preso ao estado do boot (Legacy, UEFI ou UEFI+Secure Boot). A senha original continua valendo.</p>
    <div class="row"><label><input id="dk_efi" type="checkbox" ${(d.opcoes?d.opcoes.usar_efi:true)&&d.uefi?'checked':''} ${d.uefi?'':'disabled'}> Usar segredo na NVRAM UEFI <b>(recomendado)</b></label>
+   <label><input id="dk_tpm" type="checkbox" ${(d.opcoes?d.opcoes.usar_tpm:true)&&d.seguranca&&d.seguranca.tpm_presente?'checked':''} ${d.seguranca&&d.seguranca.tpm_presente?'':'disabled'}> Usar TPM 2.0 <b>(recomendado; detectado automaticamente)</b></label>
    <label><input id="dk_disco" type="checkbox" ${(d.opcoes?d.opcoes.incluir_disco:true)?'checked':''}> Incluir o serial do disco (protege contra clonagem)</label></div>
    <div class="row">${d.ativo?`<button class="p" data-act="dk_atualizar">Atualizar ID digital (hardware trocado / re-selar)</button><button class="d" data-act="dk_desativar">Desativar desbloqueio automático</button>`:`<button class="p" data-act="dk_selar">Ativar desbloqueio automático</button>`}</div></div>
 
@@ -360,7 +373,7 @@ async function discoAcao(a,d){
    case 'dk_selar':{if(!senha)return toast('Informe a senha atual do LUKS','e');
      if(!ask('Ativar o desbloqueio automático?\n\nO servidor passará a abrir o disco sozinho NO HARDWARE ATUAL. Isso pode levar alguns minutos (reconstrói o initramfs). A senha continua valendo.'))return true;
      toast('Ativando… pode levar alguns minutos');
-     const r=await rpc('disco.selar',{senha,usar_efi:$('#dk_efi').checked,incluir_disco:$('#dk_disco').checked},900);if(r.sucesso)limpar();return true}
+     const r=await rpc('disco.selar',{senha,usar_efi:$('#dk_efi').checked,usar_tpm:$('#dk_tpm')?$('#dk_tpm').checked:null,incluir_disco:$('#dk_disco').checked},900);if(r.sucesso)limpar();return true}
    case 'dk_atualizar':{if(!senha)return toast('Informe a senha atual do LUKS','e');toast('Atualizando…');
      const r=await rpc('disco.atualizar_id',{senha},900);if(r.sucesso)limpar();return true}
    case 'dk_desativar':{if(!senha)return toast('Informe a senha atual do LUKS','e');
@@ -392,6 +405,7 @@ function cartaoServidor(x){
   if(r.pendentes)alertas.push(`⚠️ ${r.pendentes} cliente(s) aguardando aprovação`);
   if(r.rede_estado&&r.rede_estado!=='ok')alertas.push('⚠️ rede: '+esc(r.rede_estado));
   if(r.fw_ativo===false)alertas.push('⚠️ firewall desligado');
+  if(r.seg_violacao)alertas.push('🚨 violação de boot detectada: desbloqueio automático revogado');
   if(r.hw_mudou)alertas.push('⚠️ hardware mudou: o próximo boot pedirá a senha do disco');
   if(r.av_instalado&&r.av_daemon===false)alertas.push('⚠️ antivírus parado');
   const sinal=(v,t)=>v==null?`<span class="mu">${t} —</span>`:v?`<span class="ok">${t} ✓</span>`:`<span class="er">${t} ✗</span>`;
@@ -400,7 +414,7 @@ function cartaoServidor(x){
    <div class="mu" style="font-size:12px">${off?(r.tem_dados?'offline — dados da última conexão':'aguardando conexão…'):(x.seguro?'🔒 canal seguro · ':'')+'ligado há '+up(r.boot_ts)}${r.versao?' · v'+esc(r.versao):''}</div>
    <div style="margin:6px 0">${rede} <span class="mu">${esc(r.ip||'')}</span></div>
    ${mini('CPU',r.cpu)}${mini('Memória',r.mem)}${mini('Disco',r.disco)}
-   <div style="margin-top:8px;font-size:12px;display:flex;gap:10px;flex-wrap:wrap">${sinal(r.fw_ativo,'Firewall')}${sinal(r.aa_ativo,'AppArmor')}${sinal(r.av_instalado?r.av_daemon:null,'Antivírus')}${sinal(r.luks,'LUKS')}${r.disco_auto?'<span class="ok">auto-desbloqueio</span>':''}
+   <div style="margin-top:8px;font-size:12px;display:flex;gap:10px;flex-wrap:wrap">${sinal(r.fw_ativo,'Firewall')}${sinal(r.aa_ativo,'AppArmor')}${sinal(r.av_instalado?r.av_daemon:null,'Antivírus')}${sinal(r.luks,'LUKS')}${r.disco_auto?'<span class="ok">auto-desbloqueio</span>':''}${r.seg_nivel?`<span class="${NIVCOR[r.seg_nivel]||'mu'}" title="${esc(r.seg_rotulo||'')}">🛡 ${esc(r.seg_nivel)} · ${esc(r.seg_modo||'')}${r.seg_tpm?' · TPM':''}</span>`:''}
     <span class="mu">${r.updates!=null?r.updates+' atualização(ões)':''}</span>${r.bloqueios?`<span class="ok">${r.bloqueios} bloqueio(s) físico(s)</span>`:''}</div>
    ${alertas.length?`<div class="wa" style="margin-top:8px;font-size:12px">${alertas.join('<br>')}</div>`:''}
    <div class="row" style="margin-top:10px"><button class="p" data-act="srv_adm" data-id="${esc(x.id)}">Administrar</button><button class="d" data-act="srv_rem" data-id="${esc(x.id)}">Remover do cliente</button></div></div>`}

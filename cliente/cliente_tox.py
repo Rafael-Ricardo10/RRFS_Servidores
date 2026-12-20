@@ -2618,6 +2618,11 @@ def _resumo_servidor(sid):
         "pendentes": len((cl or {}).get("pendentes", [])),
         "bloqueios": sum(1 for v in hw.values() if v),
         "disco_auto": dk.get("ativo"), "hw_mudou": dk.get("hardware_mudou"),
+        "seg_nivel": (dk.get("seguranca") or {}).get("nivel"),
+        "seg_rotulo": (dk.get("seguranca") or {}).get("rotulo"),
+        "seg_modo": (dk.get("seguranca") or {}).get("rotulo_modo"),
+        "seg_tpm": (dk.get("seguranca") or {}).get("tpm_ativo"),
+        "seg_violacao": bool(dk.get("violacao")),
         "tem_dados": bool(t),
     }
 

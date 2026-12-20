@@ -13,6 +13,31 @@ v4.4 - LVM sobre LUKS (instalação padrão "LVM criptografado" do Debian):
   /dev/mapper/<vg>-root, o nome nunca batia com o crypttab e o painel dizia
   "não está em LUKS" mesmo com o disco criptografado.
 
+v4.5 - ADULTERAÇÃO / POSTURA DE BOOT (detecção + revogação, sem TPM):
+  * impressão do firmware (SecureBoot, SetupMode, PK, KEK, db) gravada ao
+    selar e conferida a cada partida do serviço. Se mudou (BIOS resetada,
+    Secure Boot desligado, chaves trocadas) o segredo da NVRAM é APAGADO:
+    o próximo boot pede a senha e o evento vai ao log. "Atualizar ID" (com
+    a senha) aceita o novo estado.
+  * obter_status() passa a trazer 'postura' (checklist) e 'violacao'.
+  LIMITE REAL: sem TPM, quem tem o servidor INTEIRO e consegue dar boot
+  por outro sistema lê a NVRAM e deriva a chave. Isto aqui DETECTA e
+  REVOGA depois do fato; só TPM (ou fator externo) impede de verdade.
+
+v5.0 - TPM 2.0 (opcional, automático quando existe):
+  * 2º ingrediente da chave: 'tpm.secret' = 256 bits aleatórios SELADOS no
+    TPM com política de PCR (padrão: PCR 7 = estado/autoridades do Secure
+    Boot). O TPM só entrega o segredo se o estado de boot medido for o
+    original: pendrive/live com outro caminho de boot ou BIOS resetada
+    mudam o PCR e o TPM RECUSA. A chave final precisa do TPM E da NVRAM.
+  * exige Secure Boot LIGADO (sem ele o PCR 7 quase não varia); sem TPM,
+    sem tpm2-tools ou sem Secure Boot o sistema continua como antes
+    (NVRAM/IDs) e informa o motivo. Qualquer falha no boot => senha.
+  * LIMITE CONHECIDO: com as chaves PADRÃO do Secure Boot, outro sistema
+    assinado pela Microsoft (ex.: um Linux live) gera o MESMO PCR 7. Isso
+    só se fecha com chaves de Secure Boot próprias + boot unificado
+    assinado (não automatizado aqui).
+
 COMO FUNCIONA (e por que NÃO é só "comparar um ID")
   Um arquivo que apenas compara o ID do hardware não protege nada: quem
   tem o disco lê /boot e pega a chave. Aqui a chave de desbloqueio é
@@ -53,6 +78,7 @@ import shutil
 import hashlib
 import logging
 import subprocess
+import tempfile
 import threading
 from datetime import datetime
 
@@ -73,6 +99,14 @@ EFI_NOME = 'RRFSKey'
 SLOT_AUTO = 6
 SLOT_MIGRACAO = 7
 VERSAO_DERIVACAO = 'RRFS-LUKS-v1'
+GUID_GLOBAL = '8be4df61-93ca-11d2-aa0d-00e098032b8c'
+GUID_DB = 'd719b2cb-3d3a-4596-a3bc-dad00e67656f'
+VARS_BOOT = (('SecureBoot', GUID_GLOBAL), ('SetupMode', GUID_GLOBAL),
+             ('PK', GUID_GLOBAL), ('KEK', GUID_GLOBAL), ('db', GUID_DB))
+TPM_ARQS = ('tpm.pub', 'tpm.priv', 'tpm.pcrs', 'tpm.alg')
+TPM_FERRAMENTAS = ('tpm2_createprimary', 'tpm2_createpolicy', 'tpm2_create',
+                   'tpm2_load', 'tpm2_unseal', 'tpm2_flushcontext')
+PCRS_PADRAO = 'sha256:7'
 PBKDF_EXTRA = []        # só os testes alteram (KDF rápido em contêineres)
 
 CAMPOS_DMI = ('product_uuid', 'board_serial', 'product_serial',
@@ -129,6 +163,39 @@ efi_secret() {
     tail -c +5 "$EFI_FILE" | od -An -v -tx1 | tr -d ' \n'
 }
 
+tpm_secret() {
+    [ -r "$CFG/tpm.pub" ] && [ -r "$CFG/tpm.priv" ] && [ -r "$CFG/tpm.pcrs" ] || return 1
+    alg=$(cat "$CFG/tpm.alg" 2>/dev/null); [ -n "$alg" ] || alg=ecc
+    pcrs=$(cat "$CFG/tpm.pcrs")
+    if [ -z "$RRFS_TESTE" ]; then
+        modprobe tpm_tis 2>/dev/null; modprobe tpm_crb 2>/dev/null
+        i=0
+        while [ ! -e /dev/tpmrm0 ] && [ ! -e /dev/tpm0 ] && [ "$i" -lt 10 ]; do
+            sleep 1; i=$((i+1))
+        done
+    fi
+    if [ -z "$TPM2TOOLS_TCTI" ]; then
+        if [ -e /dev/tpmrm0 ]; then export TPM2TOOLS_TCTI="device:/dev/tpmrm0"
+        elif [ -e /dev/tpm0 ]; then export TPM2TOOLS_TCTI="device:/dev/tpm0"
+        else return 1; fi
+    fi
+    T="/run/rrfs-tpm.$$"
+    mkdir -p "$T" 2>/dev/null || return 1
+    chmod 700 "$T" 2>/dev/null
+    v=""
+    if tpm2_createprimary -C o -G "$alg" -g sha256 -c "$T/p.ctx" -Q >/dev/null 2>&1; then
+        tpm2_flushcontext -t >/dev/null 2>&1; tpm2_flushcontext -l >/dev/null 2>&1; tpm2_flushcontext -s >/dev/null 2>&1
+        if tpm2_load -C "$T/p.ctx" -u "$CFG/tpm.pub" -r "$CFG/tpm.priv" -c "$T/s.ctx" -Q >/dev/null 2>&1; then
+            tpm2_flushcontext -t >/dev/null 2>&1; tpm2_flushcontext -l >/dev/null 2>&1; tpm2_flushcontext -s >/dev/null 2>&1
+            v=$(tpm2_unseal -c "$T/s.ctx" -p "pcr:$pcrs" 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
+            tpm2_flushcontext -t >/dev/null 2>&1; tpm2_flushcontext -l >/dev/null 2>&1; tpm2_flushcontext -s >/dev/null 2>&1
+        fi
+    fi
+    rm -rf "$T"
+    [ "${#v}" -eq 64 ] || return 1
+    printf '%s' "$v"
+}
+
 derivar() {
     salt=$(cat "$CFG/salt") || return 1
     campos=$(cat "$CFG/campos") || return 1
@@ -139,6 +206,7 @@ salt=$salt"
             dmi.*) v=$(cat "$DMI/${c#dmi.}" 2>/dev/null | norm) ;;
             disco.serial) v=$(disco_serial | norm) ;;
             efi.secret) v=$(efi_secret) || return 1 ;;
+            tpm.secret) v=$(tpm_secret) || return 1 ;;
             *) return 1 ;;
         esac
         canon="$canon
@@ -173,9 +241,22 @@ prereqs() { echo "$PREREQ"; }
 case "$1" in prereqs) prereqs; exit 0 ;; esac
 . /usr/share/initramfs-tools/hook-functions
 mkdir -p "${DESTDIR}/etc/rrfs-luks"
-for f in keyscript salt campos migracao.key; do
+for f in keyscript salt campos migracao.key tpm.pub tpm.priv tpm.pcrs tpm.alg; do
     [ -f "/etc/rrfs-luks/$f" ] && cp -p "/etc/rrfs-luks/$f" "${DESTDIR}/etc/rrfs-luks/$f"
 done
+if [ -f /etc/rrfs-luks/tpm.pub ]; then
+    for b in tpm2_createprimary tpm2_load tpm2_unseal tpm2_flushcontext; do
+        p=$(command -v "$b" 2>/dev/null)
+        [ -n "$p" ] && [ -x "$p" ] && copy_exec "$p"
+    done
+    # o TCTI "device" é carregado por dlopen: copy_exec não o enxerga
+    for l in /usr/lib/*/libtss2-tcti-device.so.* /usr/lib/libtss2-tcti-device.so.* \
+             /lib/*/libtss2-tcti-device.so.*; do
+        [ -e "$l" ] || continue
+        copy_exec "$(readlink -f "$l")" "$(dirname "$l")/$(basename "$l")"
+    done
+    manual_add_modules tpm tpm_tis_core tpm_tis tpm_crb 2>/dev/null || true
+fi
 chmod 0755 "${DESTDIR}/etc/rrfs-luks/keyscript" 2>/dev/null
 for b in sha512sum od tr cut sed head cat readlink basename dirname tail udevadm; do
     p=$(command -v "$b" 2>/dev/null)
@@ -243,6 +324,16 @@ def _apagar_seguro(caminho):
         os.remove(caminho)
     except OSError:
         pass
+
+
+def _efivar(nome, guid):
+    """Conteúdo (sem os 4 bytes de atributos) de uma variável UEFI."""
+    d = os.environ.get('RRFS_EFIVARS_DIR', '/sys/firmware/efi/efivars')
+    try:
+        with open(os.path.join(d, f'{nome}-{guid}'), 'rb') as f:
+            return f.read()[4:]
+    except OSError:
+        return None
 
 
 def _caminhos_env():
@@ -316,6 +407,7 @@ class DiscoLuks:
         self._path = os.path.join(base_dir, 'dados', 'luks.json')
         self._lock = threading.Lock()
         self._eventos = []
+        self._tpm_cache = None
         self.cfg = self._ler_cfg()
 
     # ── persistência ──────────────────────────────────────
@@ -333,6 +425,10 @@ class DiscoLuks:
         cfg.setdefault('selado_em', '')
         cfg.setdefault('migracao', {'ativa': False, 'criada_em': ''})
         cfg.setdefault('boot', {'grub': False, 'bios': False, 'usb': False})
+        cfg.setdefault('travar_se_violar', True)
+        cfg.setdefault('usar_tpm', True)
+        cfg.setdefault('tpm_ativo', False)
+        cfg.setdefault('tpm_pcrs', PCRS_PADRAO)
         return cfg
 
     def _salvar(self):
@@ -461,6 +557,8 @@ class DiscoLuks:
             return _norm(self._disco_serial(dev))
         if campo == 'efi.secret':
             return self._efi_secret()
+        if campo == 'tpm.secret':
+            return self._tpm_segredo_atual()
         return ''
 
     def _campos(self, usar_efi, incluir_disco):
@@ -496,11 +594,17 @@ class DiscoLuks:
                 b = min(4 * len(v), 40)
             elif c == 'efi.secret' and len(v) >= 64:
                 b = 256
+            elif c == 'tpm.secret' and len(v) >= 64:
+                b = 128
             # disco.serial/vendor/nome: identificam, mas NÃO são segredo
             bits += b
             mascara = ('•' * max(len(v) - 4, 0) + v[-4:]) if v else '—'
             if c == 'efi.secret' and v:
                 mascara = '256 bits na NVRAM da placa'
+            if c == 'tpm.secret' and v:
+                mascara = 'selado no TPM (PCR ' + ','.join(
+                    x for x in (self.cfg.get('tpm_pcrs') or PCRS_PADRAO
+                                ).split(':')[-1].split(',')) + ')'
             itens.append({'campo': c, 'valor': mascara, 'valido': valido,
                           'bits': b})
         forca = ('forte' if bits >= 128 else 'media' if bits >= 64
@@ -569,13 +673,275 @@ class DiscoLuks:
                           timeout=900)
         return rc == 0, err.strip()
 
-    def _initramfs_ok(self):
+    # ── TPM 2.0 ───────────────────────────────────────────
+    @staticmethod
+    def _tpm_env():
+        env = dict(os.environ)
+        if not env.get('TPM2TOOLS_TCTI'):
+            for d in ('/dev/tpmrm0', '/dev/tpm0'):
+                if os.path.exists(d):
+                    env['TPM2TOOLS_TCTI'] = f'device:{d}'
+                    break
+        return env
+
+    def _modo_boot(self):
+        """'uefi_sb' | 'uefi' | 'legacy'."""
+        if not self._uefi():
+            return 'legacy'
+        sb = _efivar('SecureBoot', GUID_GLOBAL)
+        sm = _efivar('SetupMode', GUID_GLOBAL)
+        if sb is not None and sb[-1:] == b'\x01' and \
+                sm is not None and sm[-1:] == b'\x00':
+            return 'uefi_sb'
+        return 'uefi'
+
+    @staticmethod
+    def _flush(env):
+        for k in ('-t', '-l', '-s'):          # objetos transitórios e sessões
+            _run(['tpm2_flushcontext', k], env=env, timeout=20)
+
+    def _ler_pcrs(self, banco, lista):
+        """{n: 'hex'} via tpm2_pcrread (vazio se falhar)."""
+        rc, out, _ = _run(['tpm2_pcrread', f'{banco}:' + ','.join(
+            str(x) for x in lista)], env=self._tpm_env(), timeout=30)
+        self._flush(self._tpm_env())
+        res = {}
+        if rc == 0:
+            for m in re.finditer(r'^\s*(\d+)\s*:\s*0x([0-9A-Fa-f]+)\s*$',
+                                 out, re.M):
+                res[int(m.group(1))] = m.group(2).lower()
+        return res
+
+    def _tpm_plano(self, modo=None):
+        """Escolhe banco e PCRs conforme o boot. Só entram PCRs que a
+        BIOS realmente mede (valor diferente de 00..00 e ff..ff).
+        -> dict(ok, banco, pcrs, ancora, ref, motivo)."""
+        modo = modo or self._modo_boot()
+        desejo, ancora = {'uefi_sb': ([7], 7), 'uefi': ([0, 5, 7], 5),
+                          'legacy': ([0, 4, 5], 4)}[modo]
+        forcar = str(self.cfg.get('tpm_pcrs_forcar') or '')
+        if re.match(r'^\d{1,2}(,\d{1,2})*$', forcar):
+            desejo = [int(x) for x in forcar.split(',')]
+            ancora = desejo[0]
+        for banco in ('sha256', 'sha1'):
+            v = self._ler_pcrs(banco, desejo)
+            med = [n for n in desejo if n in v and
+                   set(v[n]) not in ({'0'}, {'f'})]
+            if ancora in med:
+                return {'ok': True, 'banco': banco, 'ancora': ancora,
+                        'pcrs': f'{banco}:' + ','.join(str(n) for n in med),
+                        'ref': {str(n): v[n] for n in med}, 'motivo': ''}
+        return {'ok': False, 'banco': '', 'ancora': ancora, 'pcrs': '',
+                'ref': {}, 'motivo':
+                f'a BIOS não mede o PCR {ancora} neste modo de boot '
+                f'({modo}); o TPM não distinguiria outro sistema.'}
+
+    def _instalar_tpm_tools(self):
+        """Instala o tpm2-tools sozinho (apt) se faltar. -> bool."""
+        if all(shutil.which(x) for x in TPM_FERRAMENTAS):
+            return True
+        env = dict(os.environ, DEBIAN_FRONTEND='noninteractive')
+        _run(['apt-get', 'update', '-qq'], env=env, timeout=300)
+        rc, _, err = _run(['apt-get', 'install', '-y', '-qq', 'tpm2-tools'],
+                          env=env, timeout=900)
+        ok = rc == 0 and all(shutil.which(x) for x in TPM_FERRAMENTAS)
+        self._evento('tpm2-tools instalado.' if ok else
+                     'Não consegui instalar o tpm2-tools: ' + err[-120:])
+        return ok
+
+    def _tpm_estado(self, instalar=False):
+        """O que existe e se dá para usar. ok = TPM2 + ferramentas +
+        plano de PCR válido para o modo de boot (Legacy, UEFI, UEFI+SB)."""
+        d = '/sys/class/tpm/tpm0'
+        versao = _ler(os.path.join(d, 'tpm_version_major')).strip()
+        no_dev = bool(os.environ.get('TPM2TOOLS_TCTI')) or any(
+            os.path.exists(x) for x in ('/dev/tpmrm0', '/dev/tpm0'))
+        presente = no_dev and (versao in ('', '2'))
+        if presente and instalar:
+            self._instalar_tpm_tools()
+        ferr = all(shutil.which(x) for x in TPM_FERRAMENTAS)
+        modo = self._modo_boot()
+        plano = {'ok': False, 'pcrs': '', 'motivo': ''}
+        if presente and ferr:
+            plano = self._tpm_plano(modo)
+        if not presente:
+            motivo = 'Este computador não tem TPM 2.0 (ou está desligado ' \
+                     'na BIOS: procure PTT/fTPM).'
+        elif not ferr:
+            motivo = 'Falta o pacote tpm2-tools (será instalado ao ativar).'
+        elif not plano['ok']:
+            motivo = plano['motivo']
+        else:
+            motivo = ''
+        return {'presente': presente, 'ferramentas': ferr, 'modo': modo,
+                'secureboot': modo == 'uefi_sb', 'pcrs': plano['pcrs'],
+                'ok': presente and ferr and plano['ok'], 'motivo': motivo,
+                'plano': plano}
+
+    def _tpm_pcrs(self):
+        pcrs = str(self.cfg.get('tpm_pcrs') or PCRS_PADRAO)
+        return pcrs if re.match(r'^sha(1|256):\d{1,2}(,\d{1,2})*$', pcrs) \
+            else PCRS_PADRAO
+
+    def _tpm_abrir(self, pub, priv, alg, pcrs):
+        """Abre o segredo selado. -> bytes (32) ou None."""
+        env = self._tpm_env()
+        tmp = tempfile.mkdtemp(prefix='.rrfs-tpm-', dir=(
+            '/dev/shm' if os.path.isdir('/dev/shm') else None))
+        flush = lambda: self._flush(env)                                # noqa
+        p = lambda n: os.path.join(tmp, n)                               # noqa
+        try:
+            rc, _, _ = _run(['tpm2_createprimary', '-C', 'o', '-G', alg,
+                             '-g', 'sha256', '-c', p('p.ctx'), '-Q'],
+                            env=env, timeout=120)
+            flush()
+            if rc != 0:
+                return None
+            rc, _, _ = _run(['tpm2_load', '-C', p('p.ctx'), '-u', pub, '-r',
+                             priv, '-c', p('s.ctx'), '-Q'], env=env,
+                            timeout=60)
+            flush()
+            if rc != 0:
+                return None
+            rc, _, _ = _run(['tpm2_unseal', '-c', p('s.ctx'), '-p',
+                             f'pcr:{pcrs}', '-o', p('out.bin'), '-Q'],
+                            env=env, timeout=60)
+            flush()
+            if rc != 0:
+                return None
+            with open(p('out.bin'), 'rb') as f:
+                dado = f.read()
+            return dado if len(dado) == 32 else None
+        except OSError:
+            return None
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def _tpm_segredo_atual(self):
+        """Hex do segredo selado (abre no TPM; cache só na memória)."""
+        if self._tpm_cache:
+            return self._tpm_cache
+        d = lambda n: os.path.join(CFG_DIR, n)                           # noqa
+        if not all(os.path.exists(d(n)) for n in TPM_ARQS):
+            return ''
+        v = self._tpm_abrir(d('tpm.pub'), d('tpm.priv'),
+                            _ler(d('tpm.alg')).strip() or 'ecc',
+                            _ler(d('tpm.pcrs')).strip() or PCRS_PADRAO)
+        self._tpm_cache = v.hex() if v else None
+        return self._tpm_cache or ''
+
+    def _tpm_limpar(self):
+        self._tpm_cache = None
+        for n in TPM_ARQS:
+            try:
+                os.remove(os.path.join(CFG_DIR, n))
+            except OSError:
+                pass
+
+    def _tpm_selar(self, plano=None):
+        """Cria um segredo de 256 bits, sela no TPM (política de PCR),
+        CONFERE que abre e só então grava em CFG_DIR. -> (ok, erro)."""
+        plano = plano or self._tpm_plano()
+        if not plano['ok']:
+            return False, plano['motivo']
+        pcrs = plano['pcrs']
+        env = self._tpm_env()
+        tmp = tempfile.mkdtemp(prefix='.rrfs-tpm-', dir=(
+            '/dev/shm' if os.path.isdir('/dev/shm') else None))
+        p = lambda n: os.path.join(tmp, n)                               # noqa
+        flush = lambda: self._flush(env)                                # noqa
+        try:
+            segredo = os.urandom(32)
+            fd = os.open(p('secret.bin'), os.O_WRONLY | os.O_CREAT, 0o600)
+            with os.fdopen(fd, 'wb') as f:
+                f.write(segredo)
+            ultimo = ''
+            alg_ok = ''
+            flush()
+            for alg in ('ecc', 'rsa'):
+                rc, _, err = _run(['tpm2_createprimary', '-C', 'o', '-G',
+                                   alg, '-g', 'sha256', '-c', p('p.ctx'),
+                                   '-Q'], env=env, timeout=120)
+                flush()
+                if rc != 0:
+                    ultimo = err
+                    continue
+                rc, _, err = _run(['tpm2_createpolicy', '--policy-pcr', '-l',
+                                   pcrs, '-L', p('pol.dat'), '-Q'],
+                                  env=env, timeout=60)
+                flush()
+                if rc != 0:
+                    ultimo = err
+                    continue
+                rc, _, err = _run(['tpm2_create', '-C', p('p.ctx'), '-L',
+                                   p('pol.dat'), '-i', p('secret.bin'), '-u',
+                                   p('s.pub'), '-r', p('s.priv'), '-Q'],
+                                  env=env, timeout=60)
+                flush()
+                if rc != 0:
+                    ultimo = err
+                    continue
+                alg_ok = alg
+                break
+            if not alg_ok:
+                return False, (ultimo or 'falha ao selar no TPM').strip()[-200:]
+            if self._tpm_abrir(p('s.pub'), p('s.priv'), alg_ok,
+                               pcrs) != segredo:
+                return False, ('o segredo selado não abriu de volta neste '
+                               'estado de boot')
+            os.makedirs(CFG_DIR, mode=0o700, exist_ok=True)
+            _escrever(os.path.join(CFG_DIR, 'tpm.alg'), alg_ok, 0o600)
+            _escrever(os.path.join(CFG_DIR, 'tpm.pcrs'), pcrs, 0o600)
+            for n in ('pub', 'priv'):
+                shutil.copyfile(p(f's.{n}'),
+                                os.path.join(CFG_DIR, f'tpm.{n}'))
+                os.chmod(os.path.join(CFG_DIR, f'tpm.{n}'), 0o600)
+            self._tpm_cache = segredo.hex()
+            self.cfg.update(tpm_pcrs=pcrs, tpm_modo=self._modo_boot(),
+                            tpm_pcr_ref=plano['ref'])
+            return True, ''
+        except Exception as e:
+            logger.error(f'tpm selar: {e}')
+            return False, str(e)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def _verificar_tpm(self):
+        """No boot: o selo ainda abre? Se não, o estado de boot mudou."""
+        if not self.cfg.get('tpm_ativo'):
+            return
+        self._tpm_cache = None
+        if not self._tpm_segredo_atual():
+            qual = ''
+            try:
+                banco, lst = self._tpm_pcrs().split(':')
+                atual = self._ler_pcrs(banco, lst.split(','))
+                ref = self.cfg.get('tpm_pcr_ref') or {}
+                mud = [n for n, h in ref.items() if atual.get(int(n)) != h]
+                if mud:
+                    qual = ' PCR alterado(s): ' + ','.join(sorted(mud)) + '.'
+            except Exception:
+                pass
+            self._evento('ALERTA: o TPM não abre mais o selo (estado de '
+                         'boot mudou, BIOS/boot loader atualizado ou TPM '
+                         'trocado). O próximo boot pedirá a senha; use '
+                         '"Atualizar ID".' + qual)
+
+    def _initramfs_ok(self, campos=None):
         """O initramfs do kernel atual contém o keyscript e os dados?"""
         rel = os.uname().release
         img = f'/boot/initrd.img-{rel}'
         rc, out, _ = _run(['lsinitramfs', img], timeout=120)
-        return rc == 0 and 'etc/rrfs-luks/keyscript' in out \
+        ok = rc == 0 and 'etc/rrfs-luks/keyscript' in out \
             and 'etc/rrfs-luks/salt' in out
+        campos = self.cfg.get('campos') if campos is None else campos
+        if ok and 'tpm.secret' in (campos or []):
+            ok = ('etc/rrfs-luks/tpm.pub' in out and 'tpm2_unseal' in out
+                  and 'libtss2-tcti-device' in out)
+            if ok and os.path.isdir(
+                    f'/lib/modules/{rel}/kernel/drivers/char/tpm'):
+                ok = 'tpm_crb' in out or 'tpm_tis' in out
+        return ok
 
     def _instalar_boot(self, nome, salt, campos):
         os.makedirs(CFG_DIR, mode=0o700, exist_ok=True)
@@ -593,8 +959,10 @@ class DiscoLuks:
         ok, err = self._update_initramfs()
         if not ok:
             raise RuntimeError(f'update-initramfs falhou: {err[-200:]}')
-        if not self._initramfs_ok():
-            raise RuntimeError('O initramfs não recebeu o keyscript.')
+        if not self._initramfs_ok(campos):
+            raise RuntimeError('O initramfs não recebeu o keyscript'
+                               + (' / as ferramentas do TPM.'
+                                  if 'tpm.secret' in campos else '.'))
 
     def _remover_boot(self):
         bak = os.path.join(CFG_DIR, 'crypttab.original')
@@ -603,6 +971,7 @@ class DiscoLuks:
         for c in (HOOK,):
             if os.path.exists(c):
                 os.remove(c)
+        self._tpm_limpar()
         for f in ('keyscript', 'salt', 'campos', 'migracao.key'):
             p = os.path.join(CFG_DIR, f)
             if os.path.exists(p):
@@ -624,8 +993,188 @@ class DiscoLuks:
                           'erro': 'Senha do LUKS incorreta.'}
         return det, None
 
+    # ── adulteração / postura de boot ─────────────────────
+    def impressao_boot(self):
+        """Resumo do estado do firmware. {} se não for UEFI."""
+        if not self._uefi():
+            return {}
+        out = {}
+        for nome, guid in VARS_BOOT:
+            v = _efivar(nome, guid)
+            if v is None:
+                out[nome] = 'ausente'
+            elif nome in ('SecureBoot', 'SetupMode'):
+                out[nome] = v.hex()
+            else:
+                out[nome] = hashlib.sha256(v).hexdigest()[:16]
+        return out
+
+    def _revogar_segredo_efi(self):
+        """Apaga o segredo da NVRAM: o keyscript não deriva mais a chave e
+        o boot pede a senha. A senha original NÃO é afetada."""
+        _, arq = _caminhos_env()
+        try:
+            if not os.path.exists(arq):
+                return True
+            _run(['chattr', '-i', arq])
+            os.remove(arq)
+            return not os.path.exists(arq)
+        except OSError as e:
+            logger.error(f'revogar segredo efi: {e}')
+            return False
+
+    def _verificar_adulteracao(self):
+        if not self.cfg.get('ativo'):
+            return
+        atual = self.impressao_boot()
+        if not atual:
+            return
+        ref = self.cfg.get('impressao_boot')
+        if not ref:                      # 1ª vez após atualizar: registra
+            self.cfg['impressao_boot'] = atual
+            self._salvar()
+            self._evento('Impressão do firmware registrada (vigilância '
+                         'de adulteração ligada)')
+            return
+        dif = [k for k in sorted(set(ref) | set(atual))
+               if ref.get(k) != atual.get(k)]
+        if not dif:
+            if self.cfg.pop('violacao', None):
+                self._salvar()
+            return
+        v = {'em': datetime.now().isoformat(timespec='minutes'),
+             'itens': dif, 'revogado': False}
+        self._evento('ALERTA: o firmware/boot mudou (' + ', '.join(dif)
+                     + '). BIOS resetada, Secure Boot alterado ou chaves '
+                     'trocadas?')
+        if self.cfg.get('travar_se_violar', True):
+            v['revogado'] = self._revogar_segredo_efi()
+            self._evento('Desbloqueio automático REVOGADO: o próximo boot '
+                         'pedirá a senha. Use "Atualizar ID" para aceitar '
+                         'o novo estado.' if v['revogado'] else
+                         'FALHA ao revogar o segredo da NVRAM.')
+        self.cfg['violacao'] = v
+        self._salvar()
+
+    def nivel_seguranca(self):
+        """Resumo para o cliente: modo de boot, TPM e nível atual."""
+        modo = self._modo_boot()
+        te = self._tpm_estado()
+        ativo = bool(self.cfg.get('ativo'))
+        tpm_on = bool(self.cfg.get('tpm_ativo'))
+        nvram = bool(self.cfg.get('usar_efi')) and \
+            'efi.secret' in (self.cfg.get('campos') or [])
+        viol = bool(self.cfg.get('violacao'))
+        rot_modo = {'uefi_sb': 'UEFI + Secure Boot', 'uefi': 'UEFI',
+                    'legacy': 'BIOS Legacy'}[modo]
+        det, passos = [], []
+        if not ativo:
+            nivel, txt = 'manual', 'Senha manual a cada boot (sem ' \
+                'desbloqueio automático)'
+        elif tpm_on and modo == 'uefi_sb':
+            nivel, txt = 'forte', 'Forte: TPM + Secure Boot'
+        elif tpm_on and modo == 'uefi':
+            nivel, txt = 'boa', 'Boa: TPM sem Secure Boot'
+            passos.append('Ligue o Secure Boot na BIOS e use "Atualizar ID" '
+                          'para o nível forte.')
+        elif tpm_on:
+            nivel, txt = 'media', 'Média: TPM em BIOS Legacy'
+            passos.append('Migre o servidor para UEFI + Secure Boot (o '
+                          'TPM em Legacy mede pouco do boot).')
+        elif nvram:
+            nivel, txt = 'media', 'Média: segredo na NVRAM (sem TPM)'
+        else:
+            nivel, txt = 'fraca', 'Fraca: só IDs da placa/disco'
+        if viol:
+            nivel, txt = 'fraca', 'ALERTA: violação detectada — ' + txt
+        if ativo and not tpm_on:
+            if te['presente']:
+                passos.append('TPM detectado mas não usado: ' + (
+                    te['motivo'] or 'use "Atualizar ID" para selar nele.'))
+            else:
+                passos.append('Sem TPM 2.0: ative PTT/fTPM na BIOS, se a '
+                              'placa tiver.')
+        if modo == 'legacy':
+            det.append('Legacy: sem NVRAM UEFI e sem Secure Boot; o '
+                       'segredo extra vem só do TPM (se houver).')
+        if not ativo:
+            passos.append('Ative o desbloqueio automático para o '
+                          'servidor reiniciar sozinho.')
+        for p in self.postura()['itens']:
+            if not p['ok'] and p['gravidade'] in ('alta', 'media') \
+                    and p['id'] in ('grub', 'bios', 'usb'):
+                passos.append(p['texto'])
+        return {'modo_boot': modo, 'rotulo_modo': rot_modo,
+                'tpm_presente': te['presente'], 'tpm_ativo': tpm_on,
+                'tpm_pcrs': self.cfg.get('tpm_pcrs') if tpm_on else '',
+                'secureboot': modo == 'uefi_sb', 'ativo': ativo,
+                'nivel': nivel, 'rotulo': txt, 'detalhes': det,
+                'proximos_passos': passos}
+
+    def postura(self):
+        itens = []
+
+        def add(i, ok, texto, grav='alta'):
+            itens.append({'id': i, 'ok': bool(ok), 'texto': texto,
+                          'gravidade': grav})
+        uefi = self._uefi()
+        sb, sm = _efivar('SecureBoot', GUID_GLOBAL), \
+            _efivar('SetupMode', GUID_GLOBAL)
+        boot = self.cfg.get('boot', {})
+        try:
+            with open(os.path.join(self.base_dir, 'dados',
+                                   'hardware.json')) as f:
+                hw = json.load(f)
+        except Exception:
+            hw = {}
+        tpm_on = bool(self.cfg.get('tpm_ativo'))
+        add('uefi', uefi, 'Boot UEFI (permite NVRAM e Secure Boot)',
+            'media' if tpm_on else 'alta')
+        if uefi:
+            add('nvram', len(self._efi_secret()) >= 64,
+                'Segredo de 256 bits na NVRAM da placa')
+            add('secureboot', sb is not None and sb[-1:] == b'\x01',
+                'Secure Boot ligado (impede boot de pendrive não assinado)')
+            add('setupmode', sm is not None and sm[-1:] == b'\x00',
+                'Chaves do Secure Boot instaladas (fora do Setup Mode)',
+                'media')
+        add('grub', self._grub_protegido(),
+            'Senha do GRUB (impede editar entradas de boot)')
+        add('bios', boot.get('bios'),
+            'Senha de administrador da BIOS/UEFI (confirmado por você)')
+        add('usb', boot.get('usb'),
+            'Boot por USB/rede desativado na BIOS (confirmado por você)')
+        add('migracao', not self.cfg.get('migracao', {}).get('ativa'),
+            'Modo mudança de hardware desligado (chave em claro no /boot)')
+        add('hw_usb', hw.get('usb_todos'),
+            'RRFS bloqueia USB novo (vale só com o sistema em execução)',
+            'baixa')
+        te = self._tpm_estado()
+        add('tpm', self.cfg.get('tpm_ativo'),
+            'Desbloqueio selado no TPM (' + self._tpm_pcrs() + ')'
+            if te['presente'] else
+            'TPM 2.0 não encontrado (ligue PTT/fTPM na BIOS, se existir)',
+            'alta' if te['presente'] else 'info')
+        pend = [i for i in itens if not i['ok'] and i['gravidade'] != 'info']
+        if self.cfg.get('tpm_ativo'):
+            nivel = 'forte (TPM + NVRAM)' if self._modo_boot() == 'uefi_sb' \
+                else 'TPM (' + self._modo_boot() + ')'
+        elif self.cfg.get('ativo'):
+            nivel = 'média (NVRAM)' if self.cfg.get('usar_efi') \
+                else 'fraca (IDs da placa)'
+        else:
+            nivel = 'desligado'
+        return {'itens': itens, 'pendencias': len(pend), 'nivel': nivel,
+                'tpm': te,
+                'limite': 'Sem TPM, quem tem o servidor inteiro e consegue '
+                          'dar boot por outro sistema (BIOS resetada) lê a '
+                          'NVRAM e abre o disco. O RRFS detecta a mudança '
+                          'e revoga o desbloqueio automático no boot '
+                          'seguinte.'}
+
     # ── API: selar / atualizar ID ─────────────────────────
-    def selar(self, senha, usar_efi=True, incluir_disco=True):
+    def selar(self, senha, usar_efi=True, incluir_disco=True,
+              usar_tpm=None):
         with self._lock:
             det, erro = self._pre(senha)
             if erro:
@@ -645,6 +1194,25 @@ class DiscoLuks:
                         f"({av['bits']} bits de segredo). Um atacante "
                         'poderia adivinhá-los. Use boot UEFI com a NVRAM '
                         'ou mantenha a senha manual.'}
+            self._tpm_cache = None
+            usar_tpm = self.cfg.get('usar_tpm', True) if usar_tpm is None \
+                else bool(usar_tpm)
+            aviso_tpm = ''
+            com_tpm = False
+            if usar_tpm:
+                e = self._tpm_estado(instalar=True)
+                if e['ok']:
+                    ok, err = self._tpm_selar(e['plano'])
+                    if not ok:
+                        self._tpm_limpar()
+                        return {'sucesso': False,
+                                'erro': f'TPM: {err}. Nada foi alterado.'}
+                    campos.append('tpm.secret')
+                    com_tpm = True
+                else:
+                    aviso_tpm = ' TPM NÃO usado: ' + e['motivo']
+            if not com_tpm:
+                self._tpm_limpar()
             salt = os.urandom(16).hex()
             chave = self._chave(salt, campos, dev)
             slots, _ = self._slots_ativos(dev)
@@ -682,21 +1250,28 @@ class DiscoLuks:
                 self._salvar()
                 return {'sucesso': False, 'erro':
                         f'{e} — nada foi alterado no boot (rollback feito).'}
-            self.cfg.update(ativo=True, usar_efi=usar_efi,
+            self.cfg.update(ativo=True, usar_efi=usar_efi, usar_tpm=usar_tpm,
+                            tpm_ativo=com_tpm,
                             incluir_disco=bool(incluir_disco), campos=campos,
                             id_selado=self.id_digital(campos, dev),
                             selado_em=datetime.now().isoformat(
                                 timespec='minutes'))
+            self.cfg['impressao_boot'] = self.impressao_boot()
+            self.cfg.pop('violacao', None)
             self._salvar()
             self._evento('Desbloqueio automático ATIVADO '
                          f"({av['forca']}, ID {self.cfg['id_selado']})")
-            return {'sucesso': True, 'mensagem':
-                    'Desbloqueio automático ativado. A senha original '
-                    'continua valendo e será pedida se o hardware mudar.'}
+            nivel = ('TPM + NVRAM' if com_tpm and usar_efi else 'TPM' if com_tpm else
+                     'NVRAM' if usar_efi else 'IDs da placa')
+            return {'sucesso': True, 'tpm': com_tpm, 'mensagem':
+                    f'Desbloqueio automático ativado (proteção: {nivel}). '
+                    'A senha original continua valendo e será pedida se o '
+                    'hardware ou o estado de boot mudar.' + aviso_tpm}
 
     def atualizar_id(self, senha):
         return self.selar(senha, self.cfg.get('usar_efi', True),
-                          self.cfg.get('incluir_disco', True))
+                          self.cfg.get('incluir_disco', True),
+                          self.cfg.get('usar_tpm', True))
 
     def desativar(self, senha):
         with self._lock:
@@ -709,7 +1284,8 @@ class DiscoLuks:
             for s in (SLOT_AUTO, SLOT_MIGRACAO):
                 if s in slots:
                     self._kill_slot(dev, senha, s)
-            self.cfg.update(ativo=False, id_selado='', selado_em='')
+            self.cfg.update(ativo=False, id_selado='', selado_em='',
+                            tpm_ativo=False)
             self.cfg['migracao'] = {'ativa': False, 'criada_em': ''}
             self._salvar()
             self._evento('Desbloqueio automático DESATIVADO')
@@ -819,32 +1395,54 @@ class DiscoLuks:
         """Chamado na partida do servidor."""
         try:
             if not self.cfg.get('migracao', {}).get('ativa'):
+                self._verificar_tpm()
+                self._verificar_adulteracao()
                 return
-            det = self._detectar()
-            if not det['luks']:
-                return
-            dev = det['dispositivo']
-            chave_mig = _ler(os.path.join(CFG_DIR, 'migracao.key')).strip()
-            if not chave_mig:
-                self.cfg['migracao'] = {'ativa': False, 'criada_em': ''}
-                self._salvar()
-                return
-            if not os.path.exists(FLAG_MIGRACAO_USADA):
-                # o hardware antigo abriu sozinho: migração não foi usada
-                self._evento('Boot no mesmo hardware: migração cancelada')
-                with self._lock:
-                    self._cancelar_migracao_interno(
-                        dev, self._chave_automatica(dev))
-                return
-            with self._lock:
-                self._concluir_migracao(dev, chave_mig, det)
+            self._pos_boot_migracao()
         except Exception as e:
             logger.error(f'pos_boot: {e}')
+
+    def _pos_boot_migracao(self):
+        det = self._detectar()
+        if not det['luks']:
+            return
+        dev = det['dispositivo']
+        chave_mig = _ler(os.path.join(CFG_DIR, 'migracao.key')).strip()
+        if not chave_mig:
+            self.cfg['migracao'] = {'ativa': False, 'criada_em': ''}
+            self._salvar()
+            return
+        if not os.path.exists(FLAG_MIGRACAO_USADA):
+            # o hardware antigo abriu sozinho: migração não foi usada
+            self._evento('Boot no mesmo hardware: migração cancelada')
+            with self._lock:
+                self._cancelar_migracao_interno(
+                    dev, self._chave_automatica(dev))
+            return
+        with self._lock:
+            self._concluir_migracao(dev, chave_mig, det)
 
     def _concluir_migracao(self, dev, chave_mig, det):
         campos = self.cfg.get('campos') or self._campos(
             self.cfg.get('usar_efi', True) and self._uefi(),
             self.cfg.get('incluir_disco', True))
+        campos = list(campos)
+        if 'tpm.secret' in campos:         # o TPM antigo ficou para trás
+            campos.remove('tpm.secret')
+            self._tpm_limpar()
+            self.cfg['tpm_ativo'] = False
+            e = self._tpm_estado(instalar=True)
+            if self.cfg.get('usar_tpm', True) and e['ok']:
+                ok, err = self._tpm_selar(e['plano'])
+                if ok:
+                    campos.append('tpm.secret')
+                    self.cfg['tpm_ativo'] = True
+                else:
+                    self._tpm_limpar()
+                    self._evento(f'TPM do novo hardware não selado: {err}')
+            else:
+                self._evento('Novo hardware sem TPM utilizável: '
+                             + e['motivo'])
         if 'efi.secret' in campos:
             if not self._garantir_efi_secret():
                 raise RuntimeError('NVRAM UEFI indisponível no novo hardware')
@@ -868,6 +1466,8 @@ class DiscoLuks:
         self.cfg.update(campos=campos, id_selado=self.id_digital(campos, dev),
                         selado_em=datetime.now().isoformat(timespec='minutes'))
         self.cfg['migracao'] = {'ativa': False, 'criada_em': ''}
+        self.cfg['impressao_boot'] = self.impressao_boot()
+        self.cfg.pop('violacao', None)
         self._salvar()
         self._evento('Novo hardware selado automaticamente '
                      f"(ID {self.cfg['id_selado']})")
@@ -986,6 +1586,10 @@ class DiscoLuks:
               'boot': dict(self.cfg.get('boot', {})),
               'eventos': list(self._eventos)}
         st['boot']['grub'] = self._grub_protegido()
+        st['postura'] = self.postura()
+        st['seguranca'] = self.nivel_seguranca()
+        st['violacao'] = self.cfg.get('violacao')
+        st['travar_se_violar'] = bool(self.cfg.get('travar_se_violar', True))
         if not det['luks']:
             return st
         dev = det['dispositivo']
@@ -1002,6 +1606,7 @@ class DiscoLuks:
             st['ativo'] and st['id_selado']
             and st['id_selado'] != st['id_atual'])
         st['opcoes'] = {'usar_efi': self.cfg.get('usar_efi', True),
+                        'usar_tpm': self.cfg.get('usar_tpm', True),
                         'incluir_disco': self.cfg.get('incluir_disco', True)}
         return st
 

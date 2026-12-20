@@ -20,7 +20,7 @@ from modulos.utils import executar_comando
 
 logger = logging.getLogger('RRFS.RPC')
 
-VERSAO = '4.3'
+VERSAO = '4.5'
 
 
 # ══════════════════════════════════════════════════════════
@@ -273,7 +273,7 @@ class RPC:
             # ── segurança do disco (LUKS) ──
             'disco.selar':        lambda a: c.disco.selar(
                 g(a, 'senha', ''), g(a, 'usar_efi', True),
-                g(a, 'incluir_disco', True)),
+                g(a, 'incluir_disco', True), g(a, 'usar_tpm')),
             'disco.atualizar_id': lambda a: c.disco.atualizar_id(
                 g(a, 'senha', '')),
             'disco.desativar':    lambda a: c.disco.desativar(
