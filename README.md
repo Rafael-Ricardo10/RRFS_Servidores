@@ -2,25 +2,29 @@
 
 Sistema para **gerenciar servidores Debian ou derivados** (Ubuntu, Mint, Raspberry Pi OS etc.), com **segurança** e **acesso remoto de qualquer lugar do mundo**, sem precisar de IP público nem de domínio.
 
+**Versão atual: v9.0**
+
 ---
 
 ## 🚀 O que o sistema faz
 
 Com ele você configura e gerencia no servidor:
 
-- 🔥 **Firewall**
-- 🌐 **Acesso remoto**
+- 🔥 **Firewall (UFW)** com regras automáticas que se reparam sozinhas
 - 🦠 **Antivírus**
-- 🔐 **DNS seguro**
 - 🧱 **AppArmor**
+- 💽 **Criptografia de disco (LUKS)** com **desbloqueio automático preso ao hardware**
+- 🔒 **TPM 2.0**: detectado e usado automaticamente quando existe
+- 🖥️ **Vários servidores** no mesmo cliente, com resumo de estado de cada um
+- 🔄 **Atualizações**, rede (cabo/Wi-Fi) e aprovação de clientes
 
 ---
 
 ## 🌍 Acesso remoto pela rede Tox
 
-O acesso remoto usa o protocolo **[Tox](https://tox.chat/)**, que é descentralizado e criptografado. Com ele você acessa o servidor de **qualquer lugar do mundo, de forma segura**.
+O acesso remoto usa o protocolo **[Tox](https://tox.chat/)**, que é descentralizado e criptografado, com uma **segunda camada de criptografia** própria do sistema. Você acessa o servidor de **qualquer lugar do mundo, de forma segura**.
 
-O sistema cria um **túnel TCP genérico** pela rede Tox. Por isso ele consegue **liberar portas externas do outro lado** da conexão, e você pode acessar vários serviços do servidor por esse túnel.
+O sistema cria um **túnel TCP genérico** pela rede Tox, e você pode acessar vários serviços do servidor por esse túnel.
 
 ### Vantagens
 
@@ -29,7 +33,7 @@ O sistema cria um **túnel TCP genérico** pela rede Tox. Por isso ele consegue 
 - ✅ **Sem abrir portas no roteador**
 - ✅ Funciona para **servidores domésticos**
 - ✅ Acesso de qualquer lugar do mundo
-- ✅ Comunicação criptografada
+- ✅ Comunicação criptografada em duas camadas
 
 ---
 
@@ -49,20 +53,46 @@ Ninguém acessa o servidor sem permissão:
 
 ### Firewall automático
 
-O próprio sistema **configura as regras do firewall automaticamente**. As regras necessárias ao funcionamento do sistema são **automáticas**.
+O firewall fica em **negar entrada e saída por padrão**. O sistema **cria e repara sozinho** as regras necessárias ao seu funcionamento. O usuário pode **adicionar novas regras** quando quiser.
 
-O usuário pode **adicionar novas regras** quando quiser.
+---
+
+## 💽 Disco criptografado com desbloqueio automático
+
+Funciona com Debian instalado com **LVM criptografado (LUKS)**, com `/boot` sem criptografia.
+
+- O servidor **reinicia sozinho**, sem ninguém digitar a senha no local.
+- A chave de desbloqueio é **derivada do hardware** (IDs da placa, serial do disco e um segredo de 256 bits na NVRAM UEFI). Disco roubado ou clonado em **outro hardware pede a senha**.
+- **Modo mudança de hardware**: permite trocar placa ou mover o HD sem ir ao local.
+- **Proteção do GRUB** por senha.
+- **Detector de adulteração**: se o Secure Boot ou as chaves da placa mudarem, o desbloqueio automático é **revogado** e o boot passa a pedir a senha.
+- A senha original do LUKS **sempre continua valendo**.
+
+### Compatível com Legacy, UEFI e TPM
+
+O sistema **detecta sozinho** o modo de boot e se há TPM 2.0 (instalando o `tpm2-tools` quando necessário):
+
+| Cenário | Nível |
+|---|---|
+| UEFI + Secure Boot + TPM | **Forte** |
+| UEFI sem Secure Boot + TPM | Boa |
+| BIOS Legacy + TPM | Média |
+| Sem TPM (UEFI, segredo na NVRAM) | Média |
+| Sem TPM (Legacy, só IDs) | Fraca |
+| Desbloqueio desligado | Senha manual |
+
+O **RRFS Cliente mostra o nível de segurança atual** de cada servidor e sugere os próximos passos para melhorar. Se o TPM deixar de abrir (BIOS ou boot alterados), o servidor pede a senha com segurança.
+
+> ⚠️ Em BIOS Legacy o TPM protege menos. Para o máximo de proteção, use **UEFI + Secure Boot + TPM**.
 
 ---
 
 ## 📁 Organização do projeto
 
-O projeto é dividido em duas pastas:
-
 | Pasta | Função | Onde usar |
 |---|---|---|
-| **`cliente`** | Acessa o servidor à distância | No computador que você usa para se conectar ao servidor |
-| **`servidor`** | Instala o sistema e gerencia o servidor | No servidor Debian (ou derivado) que será gerenciado |
+| **`cliente`** | Acessa o servidor à distância (RRFS Cliente) | No computador que você usa para se conectar |
+| **`servidor`** | Instala o sistema e gerencia o servidor | No servidor Debian (ou derivado) |
 
 ### Como usar (resumo)
 
@@ -70,7 +100,7 @@ O projeto é dividido em duas pastas:
 2. Instale a pasta **`cliente`** no computador de onde você vai acessar.
 3. Conecte o cliente ao servidor pela rede Tox.
 4. No servidor, o administrador **aceita o cliente**.
-5. Gerencie o servidor e use o túnel para acessar os serviços.
+5. Gerencie o servidor e, se quiser, ative o desbloqueio automático do disco.
 
 ---
 
