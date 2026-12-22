@@ -3287,6 +3287,15 @@ def main():
     if numero is not None:
         log.info("Servidor configurado (amigo #%s) - aguardando conexão...", numero)
 
+    try:
+        import desbloqueio_boot
+        desbloqueio_boot.registrar(
+            app, chamar_rpc, _carregar_nos,
+            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "dados_tox_cliente"))
+    except Exception:
+        log.exception("desbloqueio de boot indisponível")
+
     def _rodar_flask():
         app.run(host="127.0.0.1", port=PORTA_LOCAL, threaded=True, use_reloader=False)
 

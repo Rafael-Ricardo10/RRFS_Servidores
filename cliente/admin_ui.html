@@ -97,7 +97,7 @@ document.addEventListener('click',e=>{const a=e.target.closest('nav [data-aba]')
 function topo(){
   const sis=S.sistema||{},con=META.conectado;
   const at=(META.servidores||[]).find(x=>x.ativo);
-  $('#topo').innerHTML=(at?`<b style="font-size:16px">${esc(at.nome||'Servidor')}</b>`:'')+
+  $('#topo').innerHTML=(DB.esperando?'<span class="pill wa">🔔 servidor esperando desbloqueio (aba Disco)</span>':'')+(at?`<b style="font-size:16px">${esc(at.nome||'Servidor')}</b>`:'')+
    `<span class="pill ${con?'ok':'er'}">${con?'● conectado':'● offline'}</span>`+
    (con?`<span class="pill">${esc(META.rota===2?'UDP direto':'relay TCP')}</span>`:'')+
    `<span class="mu">${sis.versao?'servidor v'+esc(sis.versao):''}</span>`+
@@ -311,83 +311,53 @@ function tSistema(){
 
 /* ═════ v4.3: DISCO (LUKS) ═════ */
 const NIVCOR={forte:'ok',boa:'ok',media:'wa',fraca:'er',manual:'mu'};
-function cartaoSeguranca(sg,viol){
-  if(!sg)return '';
-  const c=NIVCOR[sg.nivel]||'mu';
-  const passos=(sg.proximos_passos||[]).map(x=>`<li>${esc(x)}</li>`).join('');
-  return `<div class="card" style="border-color:var(--${c==='ok'?'ok':c==='er'?'er':'wa'})"><h3>Nível de segurança do host</h3>
-   <div style="font-size:17px"><b class="${c}">${esc(sg.rotulo)}</b></div>
-   <div style="margin-top:6px">Boot: <b>${esc(sg.rotulo_modo)}</b> · TPM 2.0: ${sg.tpm_presente?(sg.tpm_ativo?'<b class="ok">em uso</b> <span class="mu">('+esc(sg.tpm_pcrs)+')</span>':'<span class="wa">detectado, não usado</span>'):'<span class="mu">não encontrado</span>'} · Secure Boot: ${sg.secureboot?'<span class="ok">ligado</span>':'<span class="mu">desligado/indisponível</span>'}</div>
-   ${(sg.detalhes||[]).map(x=>`<div class="mu">${esc(x)}</div>`).join('')}
-   ${viol?`<div class="er" style="margin-top:6px">⚠️ ${esc(typeof viol==='string'?viol:JSON.stringify(viol))}</div>`:''}
-   ${passos?`<div style="margin-top:6px">Para melhorar:<ul style="margin:4px 0 0 18px">${passos}</ul></div>`:''}</div>`}
+let DB={estado:'...',ativo:false,esperando:false};
+async function verDesbloqueio(){
+  try{const d=await (await fetch('/api/admin/desbloqueio')).json();
+    if(d.estado&&JSON.stringify(d)!==JSON.stringify(DB)){const avisar=d.esperando&&!DB.esperando;DB=d;
+      if(avisar)toast(d.alerta||'Servidor esperando desbloqueio (aba Disco)','s');
+      if(ABA==='disco')desenhar()}}catch(e){}
+  setTimeout(verDesbloqueio,2000)}
+setTimeout(verDesbloqueio,500);
+
 function tDisco(){
   const d=S.disco||{};
-  if(!d.luks)return cartaoSeguranca(d.seguranca,d.violacao)+`<div class="card"><h3>Disco (LUKS)</h3>A raiz deste servidor <b>não está em um disco LUKS</b> (ou o /etc/crypttab não a descreve). Nada para configurar aqui.${d.eventos&&d.eventos.length?`<pre>${esc(d.eventos.join('\n'))}</pre>`:''}</div>`;
-  const av=d.avaliacao||{itens:[],bits:0,forca:'fraca'};
-  const cor={forte:'ok',media:'wa',fraca:'er'}[av.forca];
-  const linhas=av.itens.map(i=>`<tr><td>${esc(i.campo)}</td><td class="mu">${esc(i.valor)}</td><td>${i.valido?'<span class="ok">ok</span>':'<span class="mu">genérico/vazio</span>'}</td><td>${i.bits?i.bits+' bits':'<span class="mu">identifica, não é segredo</span>'}</td></tr>`).join('');
-  const b=d.boot||{};
-  const chk=(v,t)=>`<span class="${v?'ok':'er'}">${v?'✓':'✗'} ${t}</span>`;
-  return `
-  ${cartaoSeguranca(d.seguranca,d.violacao)}
-  ${d.hardware_mudou?`<div class="card" style="border-color:var(--er)">⚠️ <b>O hardware mudou</b> (ID selado <code>${esc(d.id_selado)}</code> ≠ atual <code>${esc(d.id_atual)}</code>). No próximo reinício o servidor <b>pedirá a senha do LUKS</b>. Para voltar ao automático, use <b>Atualizar ID digital</b> abaixo.</div>`:''}
-  <div class="card"><h3>Estado</h3>
-   Disco: <code>${esc(d.dispositivo)}</code> (LUKS${esc(d.versao||'')}) · boot ${d.uefi?'UEFI (NVRAM disponível)':'<span class="wa">BIOS legado (sem NVRAM)</span>'}<br>
-   Desbloqueio automático: ${d.ativo?`<b class="ok">ATIVO</b> desde ${esc(d.selado_em)}`:'<b class="mu">desativado — o boot pede a senha</b>'}
-   ${d.migracao?'<br><b class="wa">⚠️ Modo mudança de hardware ARMADO (o disco está abrível por quem o tiver até o próximo boot)</b>':''}
-   <div style="margin-top:8px">ID digital atual do hardware: <code>${esc(d.id_atual||'—')}</code> ${d.ativo?`· selado: <code>${esc(d.id_selado)}</code>`:''}</div>
-   <div>Força do segredo: <b class="${cor}">${esc(av.forca)}</b> <span class="mu">(${av.bits} bits que um atacante com só o disco não conhece)</span></div>
-   <table style="margin-top:6px"><tr><th>Campo</th><th>Valor</th><th>Situação</th><th>Contribuição</th></tr>${linhas}</table></div>
-
-  <div class="card"><h3>Senha do LUKS (necessária para as ações abaixo)</h3>
-   <div class="row"><label class="cp">Senha atual do LUKS<input id="dk_senha" type="password" autocomplete="off"></label>
-   <label class="cp">Nova senha (só para trocar; mín. 10)<input id="dk_nova" type="password" autocomplete="off"></label>
-   <button data-act="dk_trocar">Alterar senha do LUKS</button></div>
-   <p class="mu">A senha nunca fica guardada. Trocar a senha <b>não afeta</b> o desbloqueio automático (ele usa um slot separado).</p></div>
-
-  <div class="card"><h3>Desbloqueio automático</h3>
-   <p class="mu">A chave é <b>derivada</b> do hardware (IDs da placa/sistema + serial do disco + um segredo de 256 bits gravado na <b>NVRAM da placa-mãe</b>, que não está no disco). Se o hardware for outro, o LUKS recusa e o boot <b>pede a senha</b>. Se houver <b>TPM 2.0</b>, o sistema o detecta (instala o <code>tpm2-tools</code> sozinho) e sela um segundo segredo nele, preso ao estado do boot (Legacy, UEFI ou UEFI+Secure Boot). A senha original continua valendo.</p>
-   <div class="row"><label><input id="dk_efi" type="checkbox" ${(d.opcoes?d.opcoes.usar_efi:true)&&d.uefi?'checked':''} ${d.uefi?'':'disabled'}> Usar segredo na NVRAM UEFI <b>(recomendado)</b></label>
-   <label><input id="dk_tpm" type="checkbox" ${(d.opcoes?d.opcoes.usar_tpm:true)&&d.seguranca&&d.seguranca.tpm_presente?'checked':''} ${d.seguranca&&d.seguranca.tpm_presente?'':'disabled'}> Usar TPM 2.0 <b>(recomendado; detectado automaticamente)</b></label>
-   <label><input id="dk_disco" type="checkbox" ${(d.opcoes?d.opcoes.incluir_disco:true)?'checked':''}> Incluir o serial do disco (protege contra clonagem)</label></div>
-   <div class="row">${d.ativo?`<button class="p" data-act="dk_atualizar">Atualizar ID digital (hardware trocado / re-selar)</button><button class="d" data-act="dk_desativar">Desativar desbloqueio automático</button>`:`<button class="p" data-act="dk_selar">Ativar desbloqueio automático</button>`}</div></div>
-
-  <div class="card"><h3>Mudança de hardware</h3>
-   <p class="mu">Vai trocar a placa-mãe ou mover o HD para outro computador e <b>não quer ir ao local digitar a senha</b>? Arme o modo antes de desligar: o primeiro boot no novo hardware abre sozinho e o sistema se sela para ele. <b class="wa">Risco:</b> a chave temporária fica no /boot (sem criptografia) até esse boot; quem tiver o disco nesse intervalo consegue abri-lo. Se o próximo boot for no mesmo hardware, o modo se cancela sozinho. Sem armar o modo, o boot no novo hardware pede a senha e depois você usa “Atualizar ID digital”.</p>
-   <div class="row">${d.migracao?'<button class="d" data-act="dk_mhw_off">Cancelar modo mudança de hardware</button>':`<button data-act="dk_mhw_on" ${d.ativo?'':'disabled'}>Armar modo mudança de hardware</button>`}</div></div>
-
-  <div class="card"><h3>Proteção do boot (essencial com desbloqueio automático)</h3>
-   <p class="mu">Sem TPM, quem ligar o <b>mesmo hardware</b> com outro sistema (pendrive) ou editar o GRUB (<code>init=/bin/bash</code>) passa por cima do LUKS. Estas camadas fecham essas portas:</p>
-   <div>${chk(b.grub,'Senha do GRUB (impede editar o boot; o boot normal continua automático)')}</div>
-   <div>${chk(b.bios,'Senha da BIOS/UEFI definida')} <button data-act="dk_conf" data-i="bios" data-v="${b.bios?0:1}">${b.bios?'desmarcar':'já fiz'}</button></div>
-   <div>${chk(b.usb,'Boot por USB/rede desativado na BIOS e ordem de boot travada')} <button data-act="dk_conf" data-i="usb" data-v="${b.usb?0:1}">${b.usb?'desmarcar':'já fiz'}</button></div>
-   <p class="mu">As duas últimas são feitas na BIOS (o sistema não consegue configurá-las nem verificá-las; aqui você só marca que fez).</p>
-   <div class="row"><label class="cp">Nova senha do GRUB (mín. 10; usuário "rrfs")<input id="dk_grub" type="password" autocomplete="off"></label><button data-act="dk_grub">${b.grub?'Trocar senha do GRUB':'Proteger o GRUB'}</button></div></div>
+  const card=`<div class="card"><h3>Desbloqueio remoto</h3>
+   <p><b class="${DB.esperando?'wa':''}">${esc(DB.estado)}</b></p>
+   ${DB.alerta?`<p><b class="wa">${esc(DB.alerta)}</b></p>`:''}
+   ${DB.ativo?`<p class="mu">Liberação automática: <b>${DB.automatico?'ligada':'desligada'}</b></p>`:'<p><label><input type="checkbox" id="dk_auto"> Liberar automaticamente quando hardware e roteador conferirem</label></p>'}
+   <div class="row"><label class="cp">Senha do LUKS<input id="dk_senha" type="password" autocomplete="off"></label>
+   ${DB.ativo?'<button class="p" data-act="dk_liberar">Liberar disco</button><button class="d" data-act="dk_desativar">Desativar</button>':'<button class="p" data-act="dk_ativar">Ativar desbloqueio pelo cliente</button>'}</div>
+   <p class="mu">Só libere se você sabe por que o servidor reiniciou.</p>
+   ${(DB.historico||[]).length?`<pre>${esc(DB.historico.join('\n'))}</pre>`:''}</div>`;
+  if(!d.luks)return card+`<div class="card"><p class="mu">${esc(d.motivo||'Sem dados do disco no momento.')}</p></div>`;
+  return card+`<div class="card"><h3>Estado</h3><p>Disco: <code>${esc(d.dispositivo)}</code></p>
+   <p class="mu">Wi-Fi usado no boot: ${esc((d.redes_boot||[]).join(', ')||'nenhum')}</p>
+   ${(d.redes_fora||[]).length?`<p class="wa">Redes não suportadas no boot: ${esc(d.redes_fora.join(', '))}</p>`:''}</div>
+  <div class="card"><h3>Alterar senha do LUKS</h3><p class="mu">Digite a senha atual no campo “Senha do LUKS” acima.</p>
+   <div class="row"><label class="cp">Nova senha (mín. 10)<input id="dk_nova" type="password" autocomplete="off"></label>
+   <button data-act="dk_trocar">Alterar senha</button></div></div>
   ${d.eventos&&d.eventos.length?`<div class="card"><h3>Eventos</h3><pre>${esc(d.eventos.join('\n'))}</pre></div>`:''}`}
 
 async function discoAcao(a,d){
-  const senha=val('dk_senha');
-  const limpar=()=>{['dk_senha','dk_nova','dk_grub'].forEach(i=>{const e=document.getElementById(i);if(e)e.value=''})};
-  switch(a){
-   case 'dk_selar':{if(!senha)return toast('Informe a senha atual do LUKS','e');
-     if(!ask('Ativar o desbloqueio automático?\n\nO servidor passará a abrir o disco sozinho NO HARDWARE ATUAL. Isso pode levar alguns minutos (reconstrói o initramfs). A senha continua valendo.'))return true;
-     toast('Ativando… pode levar alguns minutos');
-     const r=await rpc('disco.selar',{senha,usar_efi:$('#dk_efi').checked,usar_tpm:$('#dk_tpm')?$('#dk_tpm').checked:null,incluir_disco:$('#dk_disco').checked},900);if(r.sucesso)limpar();return true}
-   case 'dk_atualizar':{if(!senha)return toast('Informe a senha atual do LUKS','e');toast('Atualizando…');
-     const r=await rpc('disco.atualizar_id',{senha},900);if(r.sucesso)limpar();return true}
-   case 'dk_desativar':{if(!senha)return toast('Informe a senha atual do LUKS','e');
-     if(ask('Desativar o desbloqueio automático? O próximo boot pedirá a senha no local.')){const r=await rpc('disco.desativar',{senha},900);if(r.sucesso)limpar()}return true}
-   case 'dk_trocar':{const nova=val('dk_nova');if(!senha||!nova)return toast('Informe a senha atual e a nova','e');
-     if(ask('Alterar a senha do LUKS? Guarde a nova senha: sem ela e sem o hardware original o disco não abre.')){const r=await rpc('disco.alterar_senha',{atual:senha,nova},600);if(r.sucesso)limpar()}return true}
-   case 'dk_mhw_on':{if(!senha)return toast('Informe a senha atual do LUKS','e');
-     if(ask('Armar o modo mudança de hardware?\n\nAté o próximo boot, quem tiver o disco poderá abri-lo (a chave temporária fica no /boot). Desligue e troque o hardware logo em seguida.')){const r=await rpc('disco.mudanca_hw',{ativar:true,senha},900);if(r.sucesso)limpar()}return true}
-   case 'dk_mhw_off':{if(!senha)return toast('Informe a senha atual do LUKS','e');const r=await rpc('disco.mudanca_hw',{ativar:false,senha},900);if(r.sucesso)limpar();return true}
-   case 'dk_grub':{const g=val('dk_grub');if(!g)return toast('Informe a senha do GRUB','e');
-     if(ask('Proteger o GRUB com senha? Guarde-a: ela será exigida para editar o boot ou usar a linha de comando (o boot normal segue automático).')){toast('Aplicando…');const r=await rpc('disco.proteger_boot',{senha_grub:g},600);if(r.sucesso)limpar()}return true}
-   case 'dk_conf':{await rpc('disco.confirmar',{item:d.i,valor:d.v==='1'||d.v===1});return true}
-  }
-  return false}
+  const senha=val('dk_senha'),nova=val('dk_nova');
+  const limpar=()=>['dk_senha','dk_nova'].forEach(i=>{const e=document.getElementById(i);if(e)e.value=''});
+  if(!senha){toast('Informe a senha do LUKS','e');return true}
+  if(a==='dk_trocar'){
+    if(!nova){toast('Informe a nova senha','e');return true}
+    if(ask('Alterar a senha do LUKS? Guarde a nova senha: sem ela o disco não abre.')){
+      const r=await rpc('disco.alterar_senha',{atual:senha,nova},600);if(r.sucesso)limpar()}
+    return true}
+  const acao=a.slice(3);
+  if(acao!=='liberar'&&!ask((acao==='ativar'?'Ativar':'Desativar')+' o desbloqueio pelo cliente? Pode levar vários minutos.'))return true;
+  if(acao==='liberar'&&DB.alerta&&!DB.alerta.startsWith('Hardware e')&&!ask(DB.alerta+' Liberar mesmo assim?'))return true;
+  if(acao!=='liberar')toast('Aguarde…');
+  const auto=!!(document.getElementById('dk_auto')||{}).checked;
+  try{const r=await (await fetch('/api/admin/desbloqueio',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({acao,senha,auto})})).json();
+    if(r.erro||r.sucesso===false)toast(r.erro||'Falhou','e');else{toast(r.mensagem||'OK','s');limpar()}}
+  catch(e){toast('Cliente local não responde','e')}
+  return true}
 
 /* ═════ v4.2: VÁRIOS SERVIDORES ═════ */
 function trocouServidor(){
@@ -414,7 +384,7 @@ function cartaoServidor(x){
    <div class="mu" style="font-size:12px">${off?(r.tem_dados?'offline — dados da última conexão':'aguardando conexão…'):(x.seguro?'🔒 canal seguro · ':'')+'ligado há '+up(r.boot_ts)}${r.versao?' · v'+esc(r.versao):''}</div>
    <div style="margin:6px 0">${rede} <span class="mu">${esc(r.ip||'')}</span></div>
    ${mini('CPU',r.cpu)}${mini('Memória',r.mem)}${mini('Disco',r.disco)}
-   <div style="margin-top:8px;font-size:12px;display:flex;gap:10px;flex-wrap:wrap">${sinal(r.fw_ativo,'Firewall')}${sinal(r.aa_ativo,'AppArmor')}${sinal(r.av_instalado?r.av_daemon:null,'Antivírus')}${sinal(r.luks,'LUKS')}${r.disco_auto?'<span class="ok">auto-desbloqueio</span>':''}${r.seg_nivel?`<span class="${NIVCOR[r.seg_nivel]||'mu'}" title="${esc(r.seg_rotulo||'')}">🛡 ${esc(r.seg_nivel)} · ${esc(r.seg_modo||'')}${r.seg_tpm?' · TPM':''}</span>`:''}
+   <div style="margin-top:8px;font-size:12px;display:flex;gap:10px;flex-wrap:wrap">${sinal(r.fw_ativo,'Firewall')}${sinal(r.aa_ativo,'AppArmor')}${sinal(r.av_instalado?r.av_daemon:null,'Antivírus')}${sinal(r.luks,'LUKS')}${r.disco_auto?'<span class="ok">desbloqueio remoto</span>':''}${r.seg_nivel?`<span class="${NIVCOR[r.seg_nivel]||'mu'}" title="${esc(r.seg_rotulo||'')}">🛡 ${esc(r.seg_nivel)} · ${esc(r.seg_modo||'')}${r.seg_tpm?' · TPM':''}</span>`:''}
     <span class="mu">${r.updates!=null?r.updates+' atualização(ões)':''}</span>${r.bloqueios?`<span class="ok">${r.bloqueios} bloqueio(s) físico(s)</span>`:''}</div>
    ${alertas.length?`<div class="wa" style="margin-top:8px;font-size:12px">${alertas.join('<br>')}</div>`:''}
    <div class="row" style="margin-top:10px"><button class="p" data-act="srv_adm" data-id="${esc(x.id)}">Administrar</button><button class="d" data-act="srv_rem" data-id="${esc(x.id)}">Remover do cliente</button></div></div>`}

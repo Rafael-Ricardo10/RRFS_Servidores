@@ -17,6 +17,7 @@ import logging
 import threading
 
 from modulos.utils import executar_comando
+from modulos import disco_remoto
 
 logger = logging.getLogger('RRFS.RPC')
 
@@ -271,21 +272,14 @@ class RPC:
             'arq.enviar_cancelar': lambda a: c.arquivos.enviar_cancelar(
                 g(a, 'id', '')),
             # ── segurança do disco (LUKS) ──
-            'disco.selar':        lambda a: c.disco.selar(
-                g(a, 'senha', ''), g(a, 'usar_efi', True),
-                g(a, 'incluir_disco', True), g(a, 'usar_tpm')),
-            'disco.atualizar_id': lambda a: c.disco.atualizar_id(
-                g(a, 'senha', '')),
-            'disco.desativar':    lambda a: c.disco.desativar(
-                g(a, 'senha', '')),
             'disco.alterar_senha': lambda a: c.disco.alterar_senha(
                 g(a, 'atual', ''), g(a, 'nova', '')),
-            'disco.mudanca_hw':   lambda a: c.disco.mudanca_hw(
-                g(a, 'ativar', True), g(a, 'senha', '')),
-            'disco.proteger_boot': lambda a: c.disco.proteger_boot(
-                g(a, 'senha_grub', '')),
-            'disco.confirmar':    lambda a: c.disco.confirmar(
-                g(a, 'item', ''), g(a, 'valor', False)),
+            'disco.remoto_ativar': lambda a: disco_remoto.ativar(
+                c.disco, tox._carregar_nos(), a),
+            'disco.remoto_renovar': lambda a: disco_remoto.renovar(
+                c.disco, a),
+            'disco.remoto_desativar': lambda a: disco_remoto.desativar(
+                c.disco, a),
             # ── utilidades ──
             'sistema.ping':      lambda a: {'sucesso': True,
                                             'ts': int(time.time())},

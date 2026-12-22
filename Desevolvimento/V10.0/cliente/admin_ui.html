@@ -1,0 +1,643 @@
+<!doctype html>
+<html lang="pt-br">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RRFS Servidores - Administração</title>
+<style>
+:root{color-scheme:dark;--bg:#121212;--card:#1e1e1e;--bd:#333;--tx:#eee;--mu:#999;--ac:#4aa3ff;--ok:#3ecf8e;--er:#ff5c5c;--wa:#f5b942}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:14px Segoe UI,Arial,sans-serif;display:flex;min-height:100vh}
+nav{width:200px;background:#171717;border-right:1px solid var(--bd);padding:10px 0;flex-shrink:0}
+nav h1{font-size:15px;margin:6px 14px 12px;color:var(--ac)}
+nav a{display:block;padding:9px 16px;color:var(--tx);cursor:pointer;text-decoration:none;border-left:3px solid transparent}
+nav a:hover{background:#222}nav a.on{background:#222;border-left-color:var(--ac)}
+nav .b{background:var(--er);color:#fff;border-radius:9px;font-size:11px;padding:0 6px;margin-left:6px}
+main{flex:1;padding:16px;min-width:0}
+#topo{display:flex;gap:12px;align-items:center;margin-bottom:14px;flex-wrap:wrap}
+.pill{padding:3px 10px;border-radius:12px;font-size:12px;background:#2a2a2a}
+.ok{color:var(--ok)}.er{color:var(--er)}.wa{color:var(--wa)}.mu{color:var(--mu)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:12px;margin-bottom:12px}
+.grid .card{margin:0}
+.card h3{margin:0 0 8px;font-size:14px;color:var(--ac)}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--bd);font-size:13px;vertical-align:middle}
+th{color:var(--mu);font-weight:600}
+button{background:#2b2b2b;color:var(--tx);border:1px solid #444;border-radius:5px;padding:5px 10px;cursor:pointer;font-size:13px}
+button:hover{background:#383838}button.p{background:var(--ac);border-color:var(--ac);color:#000}
+button.d{border-color:var(--er);color:var(--er)}button:disabled{opacity:.5;cursor:default}
+input,select,textarea{background:#111;color:var(--tx);border:1px solid #444;border-radius:5px;padding:6px;font-size:13px}
+select option,select optgroup{background:#1e1e1e;color:#eee}
+input::placeholder,textarea::placeholder{color:#777}
+input:disabled,select:disabled{opacity:.55}
+label.cp{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--mu)}
+label.cp input,label.cp select{color:var(--tx);min-width:160px}
+label.cp input[type=text]{width:220px}
+button,input[type=file]{color:var(--tx)}
+input[type=text],input[type=password],input[type=number]{width:150px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:6px 0}
+.sw{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--bd)}
+.sw small{color:var(--mu);display:block}
+#toast{position:fixed;right:16px;bottom:16px;max-width:380px;display:flex;flex-direction:column;gap:6px}
+#toast div{background:#262626;border-left:4px solid var(--ac);padding:9px 12px;border-radius:5px}
+#toast .e{border-color:var(--er)}#toast .s{border-color:var(--ok)}
+.tab{display:none}.tab.on{display:block}
+pre{background:#0b0b0b;padding:8px;border-radius:5px;overflow:auto;max-height:200px;font-size:12px}
+code{color:var(--wa)}
+</style>
+</head>
+<body>
+<nav id="menu"></nav>
+<main>
+ <div id="topo"></div>
+ <div id="conteudo"></div>
+</main>
+<div id="toast"></div>
+
+<script>
+const $=s=>document.querySelector(s);
+const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let S={},META={conectado:false,rota:0,sessao:false,servidores:[]},V=-1,ABA='painel',INIT=false,ATIVO_ANT=null,NAVHTML='';
+const ABAS=[['servidores','Servidores (resumo)'],['painel','Painel'],['liberados','Serviços liberados'],['arquivos','Arquivos'],['sisserv','Serviços Debian'],['logs','Logs'],['firewall','Firewall'],['servicos','Serviços Tox'],['rede','Rede / Wi-Fi'],
+ ['fisica','Proteção física'],['disco','Disco (LUKS)'],['antivirus','Antivírus'],['apparmor','AppArmor'],['clientes','Clientes'],['sistema','Sistema']];
+
+function toast(msg,t){const d=document.createElement('div');d.className=t||'';d.textContent=msg;$('#toast').appendChild(d);setTimeout(()=>d.remove(),t==='e'?7000:4000)}
+async function rpc(cmd,args,timeout){
+  try{const r=await fetch('/api/admin/rpc',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({cmd,args:args||{},timeout:timeout||60})});
+    const d=await r.json();
+    if(d.sucesso===false)toast(d.erro||'Falhou','e');else if(d.mensagem)toast(d.mensagem,'s');
+    return d}catch(e){toast('Cliente local não responde','e');return{sucesso:false}}}
+const ask=(txt)=>confirm(txt);
+
+/* ── polling LOCAL (não gera tráfego Tox) ── */
+async function poll(){
+  try{const r=await fetch('/api/admin/estado?v='+V);
+    if(r.status===403){document.body.innerHTML='<p style="padding:30px">Acesso negado. Abra pelo ícone da bandeja do RRFS Cliente.</p>';return}
+    const d=await r.json();
+    if(d.mudou){V=d.v;S=d.topicos||{};META=d;
+      if(!INIT){INIT=true;ABA=(d.servidores||[]).length>1?'servidores':'painel'}
+      if(ATIVO_ANT!==null&&ATIVO_ANT!==d.ativo)trocouServidor();
+      ATIVO_ANT=d.ativo;
+      if(ABA==='arquivos'||ABA==='logs'){menu();topo()}else desenhar()}
+  }catch(e){}
+  setTimeout(poll,1500)}
+
+function ativos(a){return (a||[]).filter(Boolean)}
+function badge(){const p=(S.clientes&&S.clientes.pendentes||[]).length;return p?`<span class="b">${p}</span>`:''}
+function menu(){
+  const sv=META.servidores||[];
+  const opts=sv.map(x=>`<option value="${esc(x.id)}" ${x.ativo?'selected':''}>${x.conectado?'🟢':'🔴'} ${esc(x.nome||'Conectando…')}</option>`).join('');
+  const h='<h1>RRFS Servidores</h1>'+(sv.length?`<div style="padding:0 12px 10px"><div class="mu" style="font-size:11px;margin-bottom:3px">Servidor em administração</div><select id="srv_sel" style="width:100%">${opts}</select></div>`:'')+
+   ABAS.map(([k,n])=>`<a data-aba="${k}" class="${k===ABA?'on':''}">${n}${k==='clientes'?badge():''}</a>`).join('');
+  if(h!==NAVHTML){NAVHTML=h;$('#menu').innerHTML=h}}
+document.addEventListener('click',e=>{const a=e.target.closest('nav [data-aba]');if(a){ABA=a.dataset.aba;$('#conteudo').dataset.tela='';desenhar();if(ABA==='antivirus')carregarQuarentena()}
+  const b=e.target.closest('[data-act]');if(b)acao(b.dataset.act,b.dataset)});
+
+function topo(){
+  const sis=S.sistema||{},con=META.conectado;
+  const at=(META.servidores||[]).find(x=>x.ativo);
+  $('#topo').innerHTML=(DB.esperando?'<span class="pill wa">🔔 servidor esperando desbloqueio (aba Disco)</span>':'')+(at?`<b style="font-size:16px">${esc(at.nome||'Servidor')}</b>`:'')+
+   `<span class="pill ${con?'ok':'er'}">${con?'● conectado':'● offline'}</span>`+
+   (con?`<span class="pill">${esc(META.rota===2?'UDP direto':'relay TCP')}</span>`:'')+
+   `<span class="mu">${sis.versao?'servidor v'+esc(sis.versao):''}</span>`+
+   (con?`<span class="pill ${META.seguro?'ok':'wa'}">${META.seguro?'🔒 2 camadas de criptografia':'handshake seguro…'}</span>`:'');
+}
+function up(b){if(!b)return'--';const s=Math.max(0,Date.now()/1000-b),d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return(d?d+'d ':'')+h+'h '+m+'m'}
+const onoff=(v,a,b)=>v?`<span class="ok">${a||'ativo'}</span>`:`<span class="er">${b||'inativo'}</span>`;
+const bar=(p)=>`<div style="background:#111;border-radius:4px;height:7px;margin-top:3px"><div style="width:${p}%;height:7px;border-radius:4px;background:${p>85?'var(--er)':p>65?'var(--wa)':'var(--ok)'}"></div></div>`;
+
+/* ═════ PAINEL ═════ */
+function tPainel(){
+  const s=S.sistema||{},fw=(S.firewall||{}).status||{},r=S.rede||{},hw=(S.hardware||{}).opcoes||{},
+   av=S.antivirus||{},aa=S.selinux||{},tx=S.tox||{},at=S.atualizacoes||{},cl=S.clientes||{};
+  const bloq=Object.keys(hw).filter(k=>hw[k]).length;
+  const pend=(cl.pendentes||[]).length;
+  return `${pend?`<div class="card" style="border-color:var(--wa)">⚠️ ${pend} cliente(s) aguardando aprovação — aba <b>Clientes</b>.</div>`:''}
+  ${at.reinicio_necessario?`<div class="card" style="border-color:var(--wa)">⚠️ Reinício necessário (kernel/biblioteca). Como o disco é LUKS, só reinicie com alguém no local.</div>`:''}
+  <div class="grid">
+   <div class="card"><h3>Servidor</h3>Ligado há ${up(s.boot_ts)}<br>CPU ${s.cpu_pct??'--'}%${bar(s.cpu_pct||0)}
+    Memória ${s.mem_pct??'--'}% de ${s.mem_gb??'--'} GB${bar(s.mem_pct||0)}Disco ${s.disco_pct??'--'}% de ${s.disco_gb??'--'} GB${bar(s.disco_pct||0)}
+    <div class="mu" style="margin-top:6px">Disco criptografado (LUKS): ${onoff(s.luks,'sim','não detectado')}</div></div>
+   <div class="card"><h3>Rede</h3>${onoff(r.estado==='ok',r.estado==='ok'?'Com internet':'',esc(r.estado||'--'))}<br>
+    ${r.tipo==='wifi'?'Wi-Fi: '+esc(r.ssid)+' ('+esc(r.sinal)+'%)':r.tipo==='cabo'?'Cabo ('+esc(r.interface)+')':'Sem conexão'}<br>
+    <span class="mu">IP ${esc(r.ip||'--')} · gateway ${esc(r.gateway||'--')}</span></div>
+   <div class="card"><h3>Firewall (UFW)</h3>${onoff(fw.ativo)}<br><span class="mu">Entrada: ${esc(fw.politica_entrada)} · Saída: ${esc(fw.politica_saida)}</span><br>${((S.firewall||{}).regras||[]).length} regras</div>
+   <div class="card"><h3>Tox</h3>${esc(tx.rede_texto||'--')}<br><span class="mu">${tx.fw_ok===false?'⚠️ regras de firewall incompletas':'regras OK'}</span></div>
+   <div class="card"><h3>AppArmor / SELinux</h3>${onoff(aa.ativo)} <span class="mu">${esc(aa.motor||'')}</span><br><span class="mu">${aa.perfis_enforce??0} perfis em enforce</span></div>
+   <div class="card"><h3>Antivírus</h3>${av.instalado?onoff(av.daemon_ativo,'daemon ativo','daemon parado'):'<span class="wa">não instalado</span>'}<br><span class="mu">Quarentena: ${av.quarentena_total??0}${av.scan_ativo?' · escaneando…':''}</span></div>
+   <div class="card"><h3>Proteção física</h3>${bloq?`<span class="ok">${bloq} bloqueio(s) ativo(s)</span>`:'<span class="mu">nenhum bloqueio</span>'}<br><span class="mu">${(hw.usb_todos?'USB total ':'')+(hw.usb_armazenamento?'· pen drive ':'')+(hw.teclado?'· teclado ':'')+(hw.mouse?'· mouse ':'')+(hw.video?'· vídeo':'')}</span></div>
+   <div class="card"><h3>Atualizações</h3>${at.pendentes??'--'} pendente(s)<br><span class="mu">Última: ${esc(at.ultima_execucao||'--')}</span></div>
+  </div>`}
+
+/* ═════ FIREWALL ═════ */
+function tFirewall(){
+  const f=S.firewall||{},regs=f.regras||[],ifs=f.interfaces||[];
+  const lin=regs.map(r=>{const ed=r.editavel!==false;
+   return `<tr><td>${esc(r.nome)}</td><td class="mu">${esc(r.categoria)}</td><td>${esc(r.direcao)}</td><td>${esc(r.protocolo)}</td><td>${esc(r.porta)}</td><td>${esc(r.ip)}</td><td>${esc(r.interface)}</td>
+   <td>${r.pausada?'<span class="wa">pausada</span>':'<span class="ok">ativa</span>'}</td><td>${ed?
+   `<button data-act="${r.pausada?'fw_reativar':'fw_pausar'}" data-id="${esc(r.id)}">${r.pausada?'Reativar':'Pausar'}</button> <button class="d" data-act="fw_remover" data-id="${esc(r.id)}">Remover</button>`:'<span class="mu">🔒 automática (protegida)</span>'}</td></tr>`}).join('');
+  return `<div class="card"><h3>Nova regra</h3><div class="row">
+   <input id="fw_nome" type="text" placeholder="Nome">
+   <select id="fw_dir"><option value="in">Entrada</option><option value="out">Saída</option><option value="ambos">Ambos</option></select>
+   <select id="fw_proto"><option>tcp</option><option>udp</option><option value="ambos">tcp+udp</option></select>
+   <input id="fw_porta" type="text" placeholder="Porta (80 ou 8000:8100)"><input id="fw_ip" type="text" placeholder="IP/rede (opcional)">
+   <select id="fw_if"><option value="">Qualquer interface</option>${ifs.map(i=>`<option value="${esc(i.nome)}">${esc(i.label||i.nome)}</option>`).join('')}</select>
+   <button class="p" data-act="fw_add">Adicionar</button><button data-act="fw_reparar">Reparar regras base/Tox</button></div></div>
+   <div class="card"><h3>Regras (${regs.length})</h3><p class="mu">As regras <b>automáticas</b> (Base: DNS/HTTP/HTTPS/NTP e Tox:) mantêm o servidor conectado e acessível; ficam protegidas e o sistema as recoloca se forem alteradas por fora.</p><div style="overflow:auto"><table><tr><th>Nome</th><th>Tipo</th><th>Dir.</th><th>Proto</th><th>Porta</th><th>IP</th><th>Interface</th><th>Estado</th><th></th></tr>${lin}</table></div></div>`}
+
+/* ═════ SERVIÇOS TOX (criar / editar) ═════ */
+let SV={edit:null};
+const PORTA_PADRAO={http:80,ssh:22,tcp:''};
+const MODELOS={vnc:{nome:'VNC',tipo:'tcp',porta:5900,dica:'Aponte o cliente VNC para 127.0.0.1:porta'},
+ novnc:{nome:'noVNC (web)',tipo:'http',esq:'http',porta:6080},
+ rdp:{nome:'Área de trabalho remota (RDP)',tipo:'tcp',porta:3389,pc:13389},
+ winbox:{nome:'Winbox (MikroTik)',tipo:'tcp',porta:8291},
+ ssh2:{nome:'SSH extra',tipo:'tcp',porta:22,pc:10022},
+ http:{nome:'Site (HTTP)',tipo:'http',esq:'http',porta:80},
+ https:{nome:'Site (HTTPS)',tipo:'http',esq:'https',porta:443},
+ rtsp:{nome:'Câmera (RTSP)',tipo:'tcp',porta:554,pc:10554},
+ smb:{nome:'Compartilhamento (SMB)',tipo:'tcp',porta:445,pc:10445}};
+function aplicarModelo(k){const m=MODELOS[k];if(!m)return;
+  if(!val('sv_nome').trim())$('#sv_nome').value=m.nome;
+  $('#sv_tipo').value=m.tipo;if(m.esq)$('#sv_esq').value=m.esq;$('#sv_porta').value=m.porta;
+  $('#sv_ext').checked=m.tipo==='tcp';$('#sv_pc').value=m.pc||'';svForm();
+  if(m.dica)toast(m.dica,'s')}
+function tServicos(){
+  const sv=(S.servicos||{}).servicos||[];
+  const ifs=((S.firewall||{}).interfaces||[]).filter(i=>i.nome&&i.nome!=='lo');
+  const e=SV.edit?sv.find(x=>x.id===SV.edit):null;
+  if(SV.edit&&!e)SV.edit=null;
+  const b=e&&e.builtin;
+  const ifsel=e?e.interface:'localhost';
+  const opcoesIf=['<option value="localhost">Neste próprio servidor (localhost)</option>'].concat(ifs.map(i=>`<option value="${esc(i.nome)}" ${i.nome===ifsel?'selected':''}>Outro equipamento da rede, via ${esc(i.label||i.nome)}</option>`));
+  if(e&&ifsel!=='localhost'&&!ifs.some(i=>i.nome===ifsel))opcoesIf.push(`<option value="${esc(ifsel)}" selected>${esc(ifsel)}</option>`);
+  const lin=sv.map(s=>`<tr><td>${esc(s.nome)}${s.builtin?' <span class="mu">(padrão)</span>':''}</td><td>${esc(s.tipo)}${s.porta_externa?' · porta no PC '+esc(s.porta_cliente||'?'):''}</td>
+   <td>${esc(s.host)}:${esc(s.porta)}</td><td>${s.ativo?'<span class="ok">ligado</span>':'<span class="mu">desligado</span>'}</td><td class="mu">${esc(s.comentario||'')}</td>
+   <td><button data-act="sv_alt" data-id="${esc(s.id)}">${s.ativo?'Desligar':'Ligar'}</button> <button data-act="sv_edit" data-id="${esc(s.id)}">Editar</button> <button data-act="sv_testar" data-id="${esc(s.id)}">Testar</button>
+   ${s.builtin?'':`<button class="d" data-act="sv_rem" data-id="${esc(s.id)}">Remover</button>`}</td></tr>`).join('');
+  return `<div class="card"><h3>${e?'Editar serviço: '+esc(e.nome):'Novo serviço (acessível pelo Tox)'}</h3>
+   ${b?'<p class="mu">Serviço padrão: aqui você só altera o comentário e a <b>porta externa</b>.</p>':''}
+   ${e?'':`<div class="row"><label class="cp">Modelo pronto (opcional)<select id="sv_modelo"><option value="">— escolher —</option><option value="vnc">VNC (TCP 5900)</option><option value="novnc">noVNC (página web 6080)</option><option value="rdp">Área de trabalho remota RDP (3389)</option><option value="winbox">Winbox / MikroTik (8291)</option><option value="http">Site HTTP (80)</option><option value="https">Site HTTPS (443)</option><option value="ssh2">SSH extra (22)</option><option value="rtsp">Câmera RTSP (554)</option><option value="smb">Compartilhamento SMB (445)</option></select></label></div>`}
+   <div class="row">
+    <label class="cp">Nome<input id="sv_nome" type="text" value="${esc(e?e.nome:'')}" ${b?'disabled':''}></label>
+    <label class="cp">Tipo<select id="sv_tipo" ${e?'disabled':''}>${['http','ssh','tcp'].map(t=>`<option value="${t}" ${e&&e.tipo===t?'selected':''}>${{http:'Página web (HTTP/HTTPS)',ssh:'SSH (terminal)',tcp:'Porta TCP (Winbox, RDP, etc.)'}[t]}</option>`).join('')}</select></label>
+    <label class="cp" id="sv_r_esq">Protocolo da página<select id="sv_esq"><option ${e&&e.esquema==='http'?'selected':''}>http</option><option ${e&&e.esquema==='https'?'selected':''}>https</option></select></label>
+    <label class="cp">Porta do serviço no servidor<input id="sv_porta" type="number" min="1" max="65535" value="${e?esc(e.porta):''}" placeholder="ex.: 8291" ${b?'disabled':''}></label>
+    <label class="cp">Onde o serviço está<select id="sv_if" ${b?'disabled':''}>${opcoesIf.join('')}</select></label>
+    <label class="cp" id="sv_r_ip">IP do equipamento (ex.: o MikroTik 192.168.88.1)<input id="sv_ip" type="text" value="${e&&e.interface!=='localhost'?esc(e.host):''}" placeholder="vazio = IP da interface" ${b?'disabled':''}></label>
+    <label class="cp">Comentário<input id="sv_com" type="text" value="${esc(e?e.comentario:'')}"></label>
+   </div>
+   <div class="row"><label><input id="sv_ext" type="checkbox" ${e&&e.porta_externa?'checked':''}> Abrir <b>porta externa</b> no meu PC (127.0.0.1)</label>
+    <label class="cp" id="sv_r_pc">Porta no meu PC<input id="sv_pc" type="number" min="1" max="65535" value="${e&&e.porta_cliente?esc(e.porta_cliente):''}" placeholder="vazio = automática (portas abaixo de 1024 usam 10000+porta)"></label></div>
+   <div class="row">${e?'':'<label><input id="sv_ligar" type="checkbox" checked> Ligar agora</label>'}
+    <button class="p" data-act="sv_salvar">${e?'Salvar alterações':'Adicionar'}</button>${e?'<button data-act="sv_cancel">Cancelar</button>':''}
+    ${e?'':'<button data-act="sv_portas">Descobrir portas abertas no servidor</button>'}</div><div id="sv_res" class="mu"></div></div>
+   <div class="card"><h3>Serviços</h3><div style="overflow:auto"><table><tr><th>Nome</th><th>Tipo</th><th>Destino</th><th>Estado</th><th>Obs.</th><th></th></tr>${lin}</table></div>
+   <p class="mu">Páginas web e SSH abrem pela aba <b>Serviços liberados</b>. Com "porta externa", o serviço também fica em <code>127.0.0.1:porta</code> no seu PC (ex.: aponte o Winbox para lá).</p></div>`}
+function svForm(){
+  const t=val('sv_tipo'),ext=$('#sv_ext');if(!ext)return;
+  const vis=(id,v)=>{const x=$('#'+id);if(x)x.style.display=v?'':'none'};
+  vis('sv_r_esq',t==='http');
+  if(t==='tcp'){ext.checked=true;ext.disabled=true}else ext.disabled=false;
+  vis('sv_r_ip',val('sv_if')!=='localhost');
+  vis('sv_r_pc',ext.checked);
+  const p=$('#sv_porta');if(p&&!p.value&&!p.disabled)p.placeholder=PORTA_PADRAO[t]?'ex.: '+PORTA_PADRAO[t]:'ex.: 8291'}
+async function svSalvar(){
+  const e=SV.edit,t=val('sv_tipo'),ext=$('#sv_ext').checked||t==='tcp';
+  const nome=val('sv_nome').trim(),porta=parseInt(val('sv_porta')),pc=val('sv_pc')?parseInt(val('sv_pc')):null;
+  const b=e&&((S.servicos||{}).servicos||[]).find(x=>x.id===e&&x.builtin);
+  if(!b){if(!nome)return toast('Informe o nome do serviço','e');
+    if(!(porta>=1&&porta<=65535))return toast('Porta do serviço inválida (1 a 65535)','e')}
+  if(ext&&pc!==null&&!(pc>=1&&pc<=65535))return toast('Porta no PC inválida (1 a 65535)','e');
+  let pc2=pc;
+  if(ext&&pc===null&&porta>0&&porta<1024&&!b){pc2=10000+porta;toast('Porta '+porta+' exige privilégio no seu PC; usando '+pc2+' (127.0.0.1:'+pc2+').','s')}
+  const ifc=val('sv_if');
+  const args={nome,tipo:t,esquema:val('sv_esq'),porta:porta||0,interface:ifc,ip_destino_custom:ifc==='localhost'?'':val('sv_ip').trim(),
+    comentario:val('sv_com'),porta_externa:ext,porta_cliente:ext?pc2:null};
+  let r;
+  if(e)r=await rpc('tox.servicos.editar',Object.assign({id:e},args));
+  else{r=await rpc('tox.servicos.adicionar',args);
+    if(r.sucesso&&r.servico&&$('#sv_ligar')&&$('#sv_ligar').checked)await rpc('tox.servicos.alternar',{id:r.servico.id})}
+  if(r.sucesso){SV.edit=null;$('#conteudo').dataset.tela='';desenhar()}}
+
+/* ═════ REDE ═════ */
+function tRede(){
+  const r=S.rede||{},redes=r.redes||[],ev=(r.eventos||[]).slice().reverse();
+  const lin=redes.map((c,i)=>`<tr><td>${i+1}</td><td>${c.tipo==='cabo'?'🔌 Cabo (rede cabeada)':'📶 '+esc(c.ssid)}${c.id===r.atual?' <span class="ok">(em uso)</span>':''}${c.quarentena?' <span class="wa">(sem internet — em espera)</span>':''}</td>
+   <td><button data-act="rd_cima" data-i="${i}" ${i===0?'disabled':''}>↑</button> <button data-act="rd_baixo" data-i="${i}" ${i===redes.length-1?'disabled':''}>↓</button>
+   ${c.tipo==='cabo'?'':`<button class="d" data-act="rd_rem" data-id="${esc(c.id)}">Remover</button>`}</td></tr>`).join('');
+  const est={ok:'Com internet',roteador_sem_internet:'Roteador OK, sem internet',sem_gateway:'Roteador inacessível',desconectado:'Desconectado',procurando:'Procurando rede…',sem_networkmanager:'NetworkManager ausente',iniciando:'Iniciando'}[r.estado]||r.estado;
+  const semPlaca=r.wifi_presente===false?`<div class="card" style="border-color:var(--wa)">📶 <b>Nenhuma placa Wi-Fi neste servidor.</b> As redes Wi-Fi que você salvar ficam guardadas e serão usadas <b>automaticamente</b> quando uma placa for detectada (por exemplo, se o HD for movido para um notebook).${(r.wifi_pendentes||[]).length?`<br><span class="mu">Aguardando placa: ${(r.wifi_pendentes||[]).map(esc).join(', ')}</span>`:''}</div>`:'';
+  return semPlaca+`<div class="card"><h3>Situação</h3><b class="${r.estado==='ok'?'ok':'wa'}">${esc(est)}</b> · ${esc(r.tipo||'--')} ${esc(r.ssid||r.interface||'')} · IP ${esc(r.ip||'--')}<br>
+   <span class="mu">Gateway ${esc(r.gateway||'--')}: ${r.gateway_ok===null?'?':r.gateway_ok?'responde':'não responde'} · Internet (1.1.1.1): ${r.internet_ok===null?'?':r.internet_ok?'responde':'não responde'}</span><br>
+   <span class="mu">Placas: ${(r.dispositivos||[]).map(d=>esc(d.iface)+' ('+(d.tipo==='wifi'?'Wi-Fi':'cabo')+', '+esc(d.estado)+')').join(' · ')||'nenhuma detectada'}</span></div>
+   <div class="card"><h3>Ordem de preferência</h3><table><tr><th>#</th><th>Rede</th><th></th></tr>${lin}</table>
+   <div class="sw"><div>Usar redes abertas (públicas) como último recurso<small>Só quando nenhuma salva tem internet. O firewall continua ativo.</small></div><input type="checkbox" id="rd_ab" ${r.abertas_ultimo_recurso?'checked':''} data-act="rd_abertas"></div>
+   <p class="mu">Se a rede em uso ficar 5 min sem internet (gateway + 1.1.1.1), o servidor passa à próxima. Quando uma de maior prioridade reaparece, ele volta para ela.</p></div>
+   <div class="card"><h3>Adicionar rede Wi-Fi</h3><div class="row"><input id="rd_ssid" type="text" placeholder="Nome (SSID)"><input id="rd_senha" type="password" placeholder="Senha (vazio = aberta)">
+   <label><input id="rd_ocu" type="checkbox"> oculta</label><button class="p" data-act="rd_add">Salvar</button><button data-act="rd_varrer">Procurar redes</button></div><div id="rd_vis"></div></div>
+   <div class="card"><h3>Eventos</h3><pre>${esc(ev.join('\n')||'—')}</pre></div>`}
+
+/* ═════ PROTEÇÃO FÍSICA ═════ */
+const OPC=[['usb_armazenamento','Bloquear pen drive / HD USB','Módulos usb_storage e uas desativados no kernel.'],
+ ['usb_todos','Bloquear TODAS as portas USB','Nenhum USB novo é autorizado (adaptadores de rede USB atuais são mantidos). Se o teclado/mouse forem USB, ficam inúteis.'],
+ ['teclado','Desativar teclado (todos)','Inclui o teclado do notebook. Não afeta a senha do disco no boot.'],
+ ['mouse','Desativar mouse / touchpad','Todos os dispositivos apontadores.'],
+ ['video','Desativar vídeo (HDMI/VGA/DP/tela)','Saídas forçadas a "off" e luz da tela a zero.']];
+function tFisica(){
+  const h=S.hardware||{},o=h.opcoes||{};
+  const sw=OPC.map(([k,t,d])=>`<div class="sw"><div>${t}<small>${d}</small></div><input type="checkbox" ${o[k]?'checked':''} data-act="hw" data-k="${k}"></div>`).join('');
+  const usb=(h.usb||[]).map(u=>`<tr><td>${esc(u.nome)}<div class="mu">${esc(u.fabricante)}</div></td><td>${esc(u.tipo)}</td><td class="mu">${esc(u.vidpid)}</td><td>${u.autorizado?'<span class="ok">autorizado</span>':'<span class="er">bloqueado</span>'}</td>
+   <td>${(h.usb_permitidos||[]).includes(u.vidpid)?`<button data-act="usb_nao" data-v="${esc(u.vidpid)}">Remover da lista</button>`:`<button data-act="usb_sim" data-v="${esc(u.vidpid)}">Permitir sempre</button>`}</td></tr>`).join('');
+  const ent=(h.entradas||[]).map(e=>`<tr><td>${esc(e.nome)}</td><td>${esc(e.tipo)}</td><td>${esc(e.via)}</td><td>${e.bloqueado?'<span class="er">bloqueado</span>':'<span class="ok">ativo</span>'}</td></tr>`).join('');
+  const vid=(h.video||[]).map(v=>`<tr><td>${esc(v.conector)}</td><td>${v.conectado?'monitor ligado':'sem monitor / desligado'}</td></tr>`).join('');
+  return `<div class="card"><h3>Bloqueios pelo kernel</h3><p class="mu">Proteja o servidor contra acesso físico (roubo, pen drive malicioso, teclado/mouse modificado). A rede nunca é bloqueada.</p>${sw}</div>
+   <div class="card"><h3>USB conectados</h3><table><tr><th>Dispositivo</th><th>Tipo</th><th>vid:pid</th><th>Estado</th><th></th></tr>${usb||'<tr><td class="mu">nenhum</td></tr>'}</table></div>
+   <div class="card"><h3>Teclados e mouses</h3><table><tr><th>Nome</th><th>Tipo</th><th>Via</th><th>Estado</th></tr>${ent||'<tr><td class="mu">nenhum</td></tr>'}</table></div>
+   <div class="card"><h3>Saídas de vídeo</h3><table>${vid||'<tr><td class="mu">nenhuma</td></tr>'}</table></div>`}
+
+/* ═════ ANTIVÍRUS ═════ */
+let QUAR=[];
+async function carregarQuarentena(){const d=await rpc('antivirus.quarentena');QUAR=d.quarentena||[];if(ABA==='antivirus')desenhar()}
+function tAntivirus(){
+  const a=S.antivirus||{},si=a.scan_info||{};
+  const q=QUAR.map(x=>`<tr><td>${esc(x.arquivo_orig)}</td><td>${esc(x.virus)}</td><td class="mu">${esc((x.data||'').slice(0,16))}</td><td><button data-act="av_rest" data-id="${esc(x.id)}">Restaurar</button> <button class="d" data-act="av_del" data-id="${esc(x.id)}">Excluir</button></td></tr>`).join('');
+  if(!a.instalado)return `<div class="card"><h3>ClamAV</h3>Não instalado. <button class="p" data-act="av_inst">Instalar</button></div>`;
+  return `<div class="card"><h3>ClamAV</h3>${esc(a.versao_clamav)} · ${a.assinaturas||0} assinaturas · banco atualizado em ${esc(a.ultima_atualizacao)}<br>
+   Daemon: ${onoff(a.daemon_ativo)} · Atualização automática: ${onoff(a.freshclam_ativo)}
+   <div class="row"><button data-act="av_upd">Atualizar banco</button><button class="p" data-act="av_scan" data-t="rapido" ${a.scan_ativo?'disabled':''}>Scan rápido</button><button data-act="av_scan" data-t="completo" ${a.scan_ativo?'disabled':''}>Scan completo</button>
+   ${a.scan_ativo?'<button class="d" data-act="av_cancel">Cancelar</button>':''}</div>
+   ${a.scan_ativo||si.progresso?`<pre>${esc(JSON.stringify(si,null,1))}</pre>`:''}
+   <div class="sw"><div>Proteção em tempo real</div><input type="checkbox" ${a.protecao_tempo_real?'checked':''} data-act="av_rt"></div></div>
+   <div class="card"><h3>Quarentena (${a.quarentena_total||0})</h3><table>${q||'<tr><td class="mu">vazia</td></tr>'}</table></div>`}
+
+/* ═════ APPARMOR ═════ */
+function tApparmor(){
+  const a=S.selinux||{},p=(a.perfis||[]).map(x=>`<tr><td>${esc(x.nome)}</td><td>${esc(x.modo)}</td><td><button data-act="aa_p" data-p="${esc(x.nome)}" data-m="enforce">Enforce</button> <button data-act="aa_p" data-p="${esc(x.nome)}" data-m="complain">Complain</button></td></tr>`).join('');
+  return `<div class="card"><h3>${esc((a.motor||'').toUpperCase())}</h3>${onoff(a.ativo)} · enforce: ${a.perfis_enforce??0} · complain: ${a.perfis_complain??0} · processos: ${a.processos??0}
+   ${a.precisa_reiniciar?`<p class="wa">${esc(a.motivo_reinicio)}</p>`:''}
+   <div class="row">${a.ativo?'<button class="d" data-act="aa_off">Desativar</button>':'<button class="p" data-act="aa_on">Ativar</button>'}</div></div>
+   <div class="card"><h3>Perfis</h3><div style="max-height:420px;overflow:auto"><table>${p||'<tr><td class="mu">nenhum</td></tr>'}</table></div></div>`}
+
+/* ═════ CLIENTES ═════ */
+function tClientes(){
+  const c=S.clientes||{},tx=S.tox||{};
+  const aut=(c.autorizados||[]).map(x=>`<tr><td><b>${esc(x.nome)}</b><div class="mu">${esc(x.chave.slice(0,16))}…</div></td><td>${x.online?'<span class="ok">online</span>':'<span class="mu">offline</span>'}</td><td class="mu">${esc((x.desde||'').slice(0,10))}</td>
+   <td><button data-act="cl_ren" data-k="${esc(x.chave)}" data-n="${esc(x.nome)}">Renomear</button> ${(c.autorizados||[]).length>1?`<button class="d" data-act="cl_rev" data-k="${esc(x.chave)}">Revogar</button>`:'<span class="mu" title="Seria impossível voltar a acessar o servidor">🔒 único cliente</span>'}</td></tr>`).join('');
+  const pen=(c.pendentes||[]).map(x=>`<tr><td><b>${esc(x.mensagem||'(sem nome)')}</b><div class="mu">${esc(x.chave)}</div></td><td class="mu">${esc((x.data||'').replace('T',' '))}</td>
+   <td><button class="p" data-act="cl_ok" data-k="${esc(x.chave)}">Aprovar</button> <button class="d" data-act="cl_no" data-k="${esc(x.chave)}">Recusar</button></td></tr>`).join('');
+  return `<div class="card"><h3>Pedidos pendentes</h3><table>${pen||'<tr><td class="mu">nenhum pedido</td></tr>'}</table>
+   <p class="mu">O primeiro cliente é aceito automaticamente na instalação. Qualquer outro precisa da sua aprovação aqui.</p></div>
+   <div class="card"><h3>Clientes autorizados</h3><table>${aut}</table><p class="mu">O único cliente autorizado não pode ser removido, e você não pode revogar o cliente que está usando agora — assim o acesso ao servidor nunca se perde sem querer.</p></div>
+   <div class="card"><h3>ID RRFS (para conectar um novo cliente)</h3>
+   <p class="mu">Contém a chave da 2ª camada de criptografia: <b>trate como senha</b>. Um novo cliente cola este ID e fica pendente até você aprovar.</p>
+   <pre id="idrrfs_box" style="white-space:pre-wrap;word-break:break-all">(clique em Mostrar)</pre>
+   <div class="row"><button data-act="idrrfs">Mostrar ID RRFS</button><button data-act="idrrfs_copiar">Copiar</button><button data-act="nospam">Gerar novo ID (nospam)</button></div></div>`}
+
+/* ═════ SISTEMA ═════ */
+let PREV=null,ARQIMP=null;
+function tSistema(){
+  const a=S.atualizacoes||{};
+  const hn=(S.sistema||{}).hostname||'';
+  return `<div class="card"><h3>Nome do servidor</h3><div class="row"><input id="host_n" type="text" value="${esc(hn)}" style="width:240px"><button class="p" data-act="host">Alterar nome</button></div><p class="mu">Letras minúsculas, números e hífen. Vale na hora e depois de reiniciar.</p></div>
+   <div class="card"><h3>Atualizações do Debian</h3>${a.pendentes??'--'} pacote(s) pendente(s) · última: ${esc(a.ultima_execucao||'--')} (${esc(a.ultimo_resultado||'--')})<br>
+   ${a.reinicio_necessario?'<span class="wa">⚠️ Reinício necessário — aguarde alguém no local (LUKS).</span>':'<span class="ok">Nenhum reinício necessário.</span>'}
+   <div class="sw"><div>Atualização automática diária (sem reiniciar)<small>02:00 lista · 03:00 instala · serviços atualizados são reiniciados sozinhos.</small></div><input type="checkbox" ${a.automatico?'checked':''} data-act="up_auto"></div>
+   <button class="p" data-act="up_agora" ${a.executando?'disabled':''}>${a.executando?'Atualizando…':'Atualizar agora'}</button></div>
+   <div class="card"><h3>Exportar / importar configuração</h3><div class="row"><button data-act="exp">Exportar (JSON)</button></div>
+   <div class="row"><input type="file" id="imp_arq" accept=".json"><button data-act="imp_prev">Pré-visualizar</button></div><div id="imp_res"></div>
+   <p class="mu">Senhas de Wi-Fi, identidade Tox e chaves de clientes nunca são exportadas.</p></div>`}
+
+/* ═════ v4.3: DISCO (LUKS) ═════ */
+const NIVCOR={forte:'ok',boa:'ok',media:'wa',fraca:'er',manual:'mu'};
+let DB={estado:'...',ativo:false,esperando:false};
+async function verDesbloqueio(){
+  try{const d=await (await fetch('/api/admin/desbloqueio')).json();
+    if(d.estado&&JSON.stringify(d)!==JSON.stringify(DB)){const avisar=d.esperando&&!DB.esperando;DB=d;
+      if(avisar)toast(d.alerta||'Servidor esperando desbloqueio (aba Disco)','s');
+      if(ABA==='disco')desenhar()}}catch(e){}
+  setTimeout(verDesbloqueio,2000)}
+setTimeout(verDesbloqueio,500);
+
+function tDisco(){
+  const d=S.disco||{};
+  const card=`<div class="card"><h3>Desbloqueio remoto</h3>
+   <p><b class="${DB.esperando?'wa':''}">${esc(DB.estado)}</b></p>
+   ${DB.alerta?`<p><b class="wa">${esc(DB.alerta)}</b></p>`:''}
+   ${DB.ativo?`<p class="mu">Liberação automática: <b>${DB.automatico?'ligada':'desligada'}</b></p>`:'<p><label><input type="checkbox" id="dk_auto"> Liberar automaticamente quando hardware e roteador conferirem</label></p>'}
+   <div class="row"><label class="cp">Senha do LUKS<input id="dk_senha" type="password" autocomplete="off"></label>
+   ${DB.ativo?'<button class="p" data-act="dk_liberar">Liberar disco</button><button class="d" data-act="dk_desativar">Desativar</button>':'<button class="p" data-act="dk_ativar">Ativar desbloqueio pelo cliente</button>'}</div>
+   <p class="mu">Só libere se você sabe por que o servidor reiniciou.</p>
+   ${(DB.historico||[]).length?`<pre>${esc(DB.historico.join('\n'))}</pre>`:''}</div>`;
+  if(!d.luks)return card+`<div class="card"><p class="mu">${esc(d.motivo||'Sem dados do disco no momento.')}</p></div>`;
+  return card+`<div class="card"><h3>Estado</h3><p>Disco: <code>${esc(d.dispositivo)}</code></p>
+   <p class="mu">Wi-Fi usado no boot: ${esc((d.redes_boot||[]).join(', ')||'nenhum')}</p>
+   ${(d.redes_fora||[]).length?`<p class="wa">Redes não suportadas no boot: ${esc(d.redes_fora.join(', '))}</p>`:''}</div>
+  <div class="card"><h3>Alterar senha do LUKS</h3><p class="mu">Digite a senha atual no campo “Senha do LUKS” acima.</p>
+   <div class="row"><label class="cp">Nova senha (mín. 10)<input id="dk_nova" type="password" autocomplete="off"></label>
+   <button data-act="dk_trocar">Alterar senha</button></div></div>
+  ${d.eventos&&d.eventos.length?`<div class="card"><h3>Eventos</h3><pre>${esc(d.eventos.join('\n'))}</pre></div>`:''}`}
+
+async function discoAcao(a,d){
+  const senha=val('dk_senha'),nova=val('dk_nova');
+  const limpar=()=>['dk_senha','dk_nova'].forEach(i=>{const e=document.getElementById(i);if(e)e.value=''});
+  if(!senha){toast('Informe a senha do LUKS','e');return true}
+  if(a==='dk_trocar'){
+    if(!nova){toast('Informe a nova senha','e');return true}
+    if(ask('Alterar a senha do LUKS? Guarde a nova senha: sem ela o disco não abre.')){
+      const r=await rpc('disco.alterar_senha',{atual:senha,nova},600);if(r.sucesso)limpar()}
+    return true}
+  const acao=a.slice(3);
+  if(acao!=='liberar'&&!ask((acao==='ativar'?'Ativar':'Desativar')+' o desbloqueio pelo cliente? Pode levar vários minutos.'))return true;
+  if(acao==='liberar'&&DB.alerta&&!DB.alerta.startsWith('Hardware e')&&!ask(DB.alerta+' Liberar mesmo assim?'))return true;
+  if(acao!=='liberar')toast('Aguarde…');
+  const auto=!!(document.getElementById('dk_auto')||{}).checked;
+  try{const r=await (await fetch('/api/admin/desbloqueio',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({acao,senha,auto})})).json();
+    if(r.erro||r.sucesso===false)toast(r.erro||'Falhou','e');else{toast(r.mensagem||'OK','s');limpar()}}
+  catch(e){toast('Cliente local não responde','e')}
+  return true}
+
+/* ═════ v4.2: VÁRIOS SERVIDORES ═════ */
+function trocouServidor(){
+  ARQ.cache.clear();ARQ.cwd='/';ARQ.itens=[];ARQ.sel.clear();ARQ.clip=null;SV.edit=null;QUAR=[];
+  ULTHTML='';$('#conteudo').dataset.tela='';
+  const o=$('#lg_out');if(o)o.textContent=''}
+document.addEventListener('change',async e=>{if(e.target.id==='srv_sel'){
+  await fetch('/api/admin/servidor/ativar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:e.target.value})});V=-1}});
+const mini=(rot,p)=>p==null?'':`<div class="mu" style="font-size:11px;margin-top:4px">${rot} ${p}%</div>${bar(p)}`;
+function cartaoServidor(x){
+  const r=x.resumo||{},off=!x.conectado;
+  const rede=r.rede_tipo==='wifi'?'📶 '+esc(r.ssid):r.rede_tipo==='cabo'?'🔌 cabo':'sem rede';
+  const alertas=[];
+  if(r.reinicio)alertas.push('⚠️ reinício necessário');
+  if(r.pendentes)alertas.push(`⚠️ ${r.pendentes} cliente(s) aguardando aprovação`);
+  if(r.rede_estado&&r.rede_estado!=='ok')alertas.push('⚠️ rede: '+esc(r.rede_estado));
+  if(r.fw_ativo===false)alertas.push('⚠️ firewall desligado');
+  if(r.seg_violacao)alertas.push('🚨 violação de boot detectada: desbloqueio automático revogado');
+  if(r.hw_mudou)alertas.push('⚠️ hardware mudou: o próximo boot pedirá a senha do disco');
+  if(r.av_instalado&&r.av_daemon===false)alertas.push('⚠️ antivírus parado');
+  const sinal=(v,t)=>v==null?`<span class="mu">${t} —</span>`:v?`<span class="ok">${t} ✓</span>`:`<span class="er">${t} ✗</span>`;
+  return `<div class="card" style="${off?'opacity:.7':''}${x.ativo?';border-color:var(--ac)':''}">
+   <h3>${x.conectado?'🟢':'🔴'} ${esc(x.nome||'Conectando… (aguardando nome)')} ${x.ativo?'<span class="pill">em administração</span>':''}</h3>
+   <div class="mu" style="font-size:12px">${off?(r.tem_dados?'offline — dados da última conexão':'aguardando conexão…'):(x.seguro?'🔒 canal seguro · ':'')+'ligado há '+up(r.boot_ts)}${r.versao?' · v'+esc(r.versao):''}</div>
+   <div style="margin:6px 0">${rede} <span class="mu">${esc(r.ip||'')}</span></div>
+   ${mini('CPU',r.cpu)}${mini('Memória',r.mem)}${mini('Disco',r.disco)}
+   <div style="margin-top:8px;font-size:12px;display:flex;gap:10px;flex-wrap:wrap">${sinal(r.fw_ativo,'Firewall')}${sinal(r.aa_ativo,'AppArmor')}${sinal(r.av_instalado?r.av_daemon:null,'Antivírus')}${sinal(r.luks,'LUKS')}${r.disco_auto?'<span class="ok">desbloqueio remoto</span>':''}${r.seg_nivel?`<span class="${NIVCOR[r.seg_nivel]||'mu'}" title="${esc(r.seg_rotulo||'')}">🛡 ${esc(r.seg_nivel)} · ${esc(r.seg_modo||'')}${r.seg_tpm?' · TPM':''}</span>`:''}
+    <span class="mu">${r.updates!=null?r.updates+' atualização(ões)':''}</span>${r.bloqueios?`<span class="ok">${r.bloqueios} bloqueio(s) físico(s)</span>`:''}</div>
+   ${alertas.length?`<div class="wa" style="margin-top:8px;font-size:12px">${alertas.join('<br>')}</div>`:''}
+   <div class="row" style="margin-top:10px"><button class="p" data-act="srv_adm" data-id="${esc(x.id)}">Administrar</button><button class="d" data-act="srv_rem" data-id="${esc(x.id)}">Remover do cliente</button></div></div>`}
+function tServidores(){
+  const sv=META.servidores||[];
+  return `<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(310px,1fr))">${sv.map(cartaoServidor).join('')}</div>
+   <div class="card" style="margin-top:12px"><h3>＋ Adicionar servidor</h3>
+   <p class="mu">Cole o <b>ID RRFS</b> (204 caracteres) do novo servidor. O nome dele aparece sozinho assim que conectar. O primeiro cliente de um servidor novo é aceito automaticamente; os demais precisam de aprovação.</p>
+   <textarea id="parear_id" style="width:100%;height:70px;background:#111;color:#eee;font-family:monospace" placeholder="ID RRFS…"></textarea>
+   <div class="row"><button class="p" data-act="parear">Adicionar servidor</button></div></div>`}
+
+/* ═════ v4.1: SERVIÇOS LIBERADOS ═════ */
+function tLiberados(){
+  const lib=META.liberados||[];
+  const lin=lib.map(s=>{
+    const ext=s.porta_externa?(s.porta_local_ok?`<span class="ok">porta aberta</span> <code>127.0.0.1:${esc(s.porta_cliente)}</code> <button data-act="copiar" data-v="127.0.0.1:${esc(s.porta_cliente)}">Copiar</button> <button data-act="tun_test" data-id="${esc(s.id)}">Testar túnel</button>
+       <div class="mu" style="font-size:12px">destino real: <code>${esc(s.destino||'—')}</code> · conexões recebidas: ${s.conexoes||0}${s.ultimo_resumo?` · último túnel: ${esc(s.ultimo_resumo)}`:''}${s.ultimo_erro?` · <span class="er">última falha: ${esc(s.ultimo_erro)}</span>`:''}</div>`
+       :`<span class="er">${esc(s.porta_local_erro||'fechada')}</span>`):'<span class="mu">—</span>';
+    let abrir='';
+    if(s.tipo==='http')abrir=`<button class="p" data-act="abrir_url" data-u="${esc(s.url)}">Abrir no navegador</button>`;
+    else if(s.tipo==='ssh')abrir=`<button class="p" data-act="abrir_url" data-u="http://127.0.0.1:2100/">Abrir terminal</button>`;
+    return `<tr><td><b>${esc(s.nome)}</b><div class="mu">${esc(s.comentario||'')}</div></td><td>${esc(s.tipo)}</td>
+     <td>${META.conectado&&META.seguro?'<span class="ok">disponível</span>':'<span class="er">servidor offline</span>'}</td><td>${ext}</td><td>${abrir}</td></tr>`}).join('');
+  return `<div class="card"><h3>Serviços liberados pelo administrador</h3>
+   <p class="mu">Tudo passa pelo túnel Tox (2 camadas de criptografia). Exemplo: libere a porta do Winbox no servidor e conecte seu Winbox em <code>127.0.0.1:porta</code>.</p>
+   <table><tr><th>Serviço</th><th>Tipo</th><th>Estado</th><th>Porta externa (neste PC)</th><th></th></tr>${lin||'<tr><td class="mu" colspan="5">Nenhum serviço ativo. Crie em Serviços (aba "Serviços Tox").</td></tr>'}</table>
+   <div class="row"><button data-act="abrir_url" data-u="http://127.0.0.1:2100/">Abrir painel completo (navegador)</button></div>
+   <p class="mu">O aplicativo não conecta (ex.: Winbox)? Clique em <b>Testar túnel</b>: a mensagem mostra onde falha. Se o teste passar, confira no equipamento se o serviço permite o <b>IP do servidor</b> (ex.: MikroTik → IP → Services → winbox → Available From) e se o firewall dele não bloqueia a porta.</p></div>`}
+
+/* ═════ SERVIÇOS DO SISTEMA (systemd) ═════ */
+let SSF={q:'',est:'todos'};
+function tSisserv(){
+  const todos=((S.servicos_sys||{}).servicos)||[];
+  const q=SSF.q.toLowerCase();
+  let l=todos.filter(s=>(!q||s.n.toLowerCase().includes(q)||(s.desc||'').toLowerCase().includes(q))&&
+    (SSF.est==='todos'||(SSF.est==='ativos'&&s.ativo==='active')||(SSF.est==='parados'&&s.ativo!=='active')||(SSF.est==='falhos'&&s.ativo==='failed')||(SSF.est==='boot'&&s.boot==='enabled')));
+  const total=l.length;l=l.slice(0,300);
+  const cor=a=>a==='active'?'ok':a==='failed'?'er':'mu';
+  const lin=l.map(s=>`<tr><td><b>${esc(s.n)}</b><div class="mu">${esc(s.desc)}</div></td><td class="${cor(s.ativo)}">${esc(s.ativo)} (${esc(s.sub)})</td><td class="mu">${esc(s.boot||'—')}</td>
+   <td>${s.ativo==='active'?`<button data-act="ss" data-n="${esc(s.n)}" data-a="parar">Parar</button> <button data-act="ss" data-n="${esc(s.n)}" data-a="reiniciar">Reiniciar</button>`:`<button class="p" data-act="ss" data-n="${esc(s.n)}" data-a="iniciar">Iniciar</button>`}
+   ${s.boot==='enabled'?`<button data-act="ss" data-n="${esc(s.n)}" data-a="desativar">Desativar no boot</button>`:(s.boot==='disabled'?`<button data-act="ss" data-n="${esc(s.n)}" data-a="ativar">Ativar no boot</button>`:'')}
+   <button data-act="ss_log" data-n="${esc(s.n)}">Logs</button></td></tr>`).join('');
+  return `<div class="card"><h3>Serviços do Debian</h3><div class="row">
+   <input id="ss_q" type="text" placeholder="Procurar serviço (nome ou descrição)…" value="${esc(SSF.q)}" style="width:300px">
+   <select id="ss_est"><option value="todos">Todos</option><option value="ativos">Ativos</option><option value="parados">Parados</option><option value="falhos">Com falha</option><option value="boot">Iniciam no boot</option></select>
+   <span class="mu">${total} serviço(s)${total>300?' (mostrando 300 — refine a busca)':''}</span></div>
+   <div style="overflow:auto"><table><tr><th>Serviço</th><th>Estado</th><th>Boot</th><th></th></tr>${lin}</table></div></div>`}
+document.addEventListener('input',e=>{
+  if(e.target.id==='ss_q'){SSF.q=e.target.value;const p=e.target.selectionStart;$('#conteudo').innerHTML=tSisserv();const n=$('#ss_q');n.focus();n.setSelectionRange(p,p);$('#ss_est').value=SSF.est}});
+document.addEventListener('change',e=>{if(e.target.id==='sv_modelo'){aplicarModelo(e.target.value);e.target.value=''}if(['sv_tipo','sv_if','sv_ext'].includes(e.target.id))svForm();if(e.target.id==='ss_est'){SSF.est=e.target.value;$('#conteudo').innerHTML=tSisserv();$('#ss_est').value=SSF.est}});
+
+/* ═════ LOGS ═════ */
+let LOGT=null;
+function tLogs(){
+  const un=((S.servicos_sys||{}).servicos||[]).map(s=>`<option value="${esc(s.n)}">`).join('');
+  return `<div class="card"><h3>Logs do servidor</h3><div class="row">
+   <select id="lg_fonte"><option value="sistema">Sistema (tudo)</option><option value="servico">Um serviço</option><option value="kernel">Kernel</option><option value="auth">Acessos (ssh/sudo/su)</option><option value="rrfs">Erros do RRFS</option><option value="tuneis">Túneis TCP (Winbox, VNC…)</option></select>
+   <input id="lg_un" type="text" list="lg_lista" placeholder="serviço (ex.: ssh)" style="width:170px"><datalist id="lg_lista">${un}</datalist>
+   <select id="lg_pri"><option value="">Todos os níveis</option><option value="err">Só erros</option><option value="warning">Avisos+</option><option value="info">Info+</option></select>
+   <input id="lg_busca" type="text" placeholder="Filtrar texto…"><select id="lg_n"><option>200</option><option>500</option><option>1000</option><option>2000</option></select>
+   <button class="p" data-act="lg_ler">Atualizar</button><label><input type="checkbox" id="lg_seg"> seguir (5 s)</label></div>
+   <pre id="lg_out" style="max-height:62vh;min-height:300px;white-space:pre-wrap">Clique em Atualizar.</pre></div>`}
+function logsIniciar(){clearInterval(LOGT);LOGT=setInterval(()=>{if(ABA!=='logs'){clearInterval(LOGT);return}if($('#lg_seg')&&$('#lg_seg').checked)lerLogs(true)},5000)}
+async function lerLogs(silencio){
+  const r=await rpc('logs.ler',{fonte:val('lg_fonte'),unidade:val('lg_un'),prioridade:val('lg_pri'),busca:val('lg_busca'),linhas:+val('lg_n')},60);
+  if(r.sucesso){const o=$('#lg_out');const fim=o.scrollTop+o.clientHeight>=o.scrollHeight-20;o.textContent=r.texto||'(vazio)';if(fim||!silencio)o.scrollTop=o.scrollHeight}}
+
+/* ═════ ARQUIVOS ═════ */
+let ARQ={cwd:'/',itens:[],sel:new Set(),clip:null,cache:new Map(),vistas:new Set()};
+const jn=(d,n)=>d==='/'?'/'+n:d+'/'+n;
+const fmt=b=>b<1024?b+' B':b<1048576?(b/1024).toFixed(1)+' KB':b<1073741824?(b/1048576).toFixed(1)+' MB':(b/1073741824).toFixed(2)+' GB';
+const dt=t=>t?new Date(t*1000).toLocaleString('pt-BR',{dateStyle:'short',timeStyle:'short'}):'';
+function tArquivos(){
+  const at=[['/','/'],['/home','home'],['/root','root'],['/etc','etc'],['/var/log','var/log'],['/DATA','DATA'],['/mnt','mnt'],['/tmp','tmp']];
+  return `<div class="card">
+   <div class="row"><button data-act="arq_up" title="Pasta acima">⬆</button><button data-act="arq_ref" title="Atualizar">⟳</button>
+   <input id="arq_end" type="text" style="flex:1;min-width:280px" value="${esc(ARQ.cwd)}" spellcheck="false"><button class="p" data-act="arq_ir">Ir</button></div>
+   <div class="row">${at.map(([p,n])=>`<button data-act="arq_cd" data-p="${p}">${n}</button>`).join('')}</div>
+   <div class="row"><button data-act="arq_novo">📁 Nova pasta</button><button data-act="arq_copiar">Copiar</button><button data-act="arq_cortar">Recortar</button><button data-act="arq_colar" id="arq_colar" disabled>Colar</button>
+   <button data-act="arq_ren">Renomear</button><button class="d" data-act="arq_del">Excluir</button>
+   <button class="p" data-act="arq_baixar">⬇ Baixar</button><button data-act="arq_env_arq">⬆ Enviar arquivos</button><button data-act="arq_env_pasta">⬆ Enviar pasta</button>
+   <input type="file" id="arq_fi" multiple hidden><input type="file" id="arq_fd" webkitdirectory hidden></div>
+   <div class="row"><span class="mu">Baixar para:</span><input id="arq_dest" type="text" style="width:340px" value="${esc(META.pasta_downloads||'')}"><button data-act="arq_dest">Salvar</button><button data-act="arq_abrirpasta">Abrir pasta</button>
+   <span class="mu">Enviar do caminho local:</span><input id="arq_loc" type="text" placeholder="/home/eu/pasta" style="width:200px"><button data-act="arq_env_local">Enviar</button></div>
+   <div id="arq_info" class="mu"></div></div>
+   <div class="card" style="padding:0"><div id="arq_lista" style="max-height:52vh;overflow:auto"></div></div>
+   <div class="card"><h3>Transferências</h3><div id="arq_transf" class="mu">nenhuma</div></div>`}
+function arqIniciar(){arqLista();arqIr(ARQ.cwd);transfPoll();
+  $('#arq_end').addEventListener('keydown',e=>{if(e.key==='Enter')arqIr($('#arq_end').value)});
+  $('#arq_fi').onchange=e=>{arqEnviar([...e.target.files]);e.target.value=''};
+  $('#arq_fd').onchange=e=>{arqEnviar([...e.target.files]);e.target.value=''}}
+async function arqIr(c,forcar){
+  c=String(c||'/').trim()||'/';const ca=forcar?null:ARQ.cache.get(c);
+  if(ca){ARQ.cwd=c;ARQ.itens=ca.itens;ARQ.sel.clear();arqLista()}          // mostra o cache na hora
+  const r=await rpc('arq.listar',{caminho:c,hash:ca?ca.hash:''});           // e só revalida (hash)
+  if(!r.sucesso){$('#arq_end').value=ARQ.cwd;return}
+  if(!r.igual){ARQ.cache.set(r.caminho,{hash:r.hash,itens:r.itens});ARQ.itens=r.itens;ARQ.cwd=r.caminho;ARQ.sel.clear()}
+  else ARQ.cwd=r.caminho;
+  $('#arq_end').value=ARQ.cwd;$('#arq_info').textContent=r.livre?'Espaço livre: '+fmt(r.livre)+(r.truncado?' · lista truncada':''):'';arqLista()}
+function arqLista(){
+  const el=$('#arq_lista');if(!el)return;
+  el.innerHTML='<table><tr><th style="width:26px"></th><th>Nome</th><th>Tamanho</th><th>Modificado</th><th>Permissões</th></tr>'+
+   ARQ.itens.map((it,i)=>{const d=it.t==='d'||it.t==='ld';return `<tr data-i="${i}" ${ARQ.sel.has(i)?'style="background:#26364a"':''}>
+   <td><input type="checkbox" data-act="arq_sel" data-i="${i}" ${ARQ.sel.has(i)?'checked':''}></td>
+   <td data-dbl="${i}" style="cursor:pointer">${d?'📁':it.t==='l'?'🔗':'📄'} ${esc(it.n)}</td><td>${d?'':fmt(it.tam)}</td><td class="mu">${dt(it.mod)}</td><td class="mu">${esc(it.perm)}</td></tr>`}).join('')+'</table>';
+  const b=$('#arq_colar');if(b)b.disabled=!ARQ.clip}
+const selCam=()=>[...ARQ.sel].map(i=>jn(ARQ.cwd,ARQ.itens[i].n));
+document.addEventListener('dblclick',e=>{const c=e.target.closest('[data-dbl]');if(!c||ABA!=='arquivos')return;const it=ARQ.itens[+c.dataset.dbl];
+  if(it.t==='d'||it.t==='ld')arqIr(jn(ARQ.cwd,it.n));else if(it.tam<=1048576)editarArq(jn(ARQ.cwd,it.n))});
+document.addEventListener('click',e=>{const c=e.target.closest('[data-dbl]');if(c&&ABA==='arquivos'&&!e.target.closest('input')){const i=+c.dataset.dbl;if(!e.ctrlKey&&!e.shiftKey)ARQ.sel.clear();ARQ.sel.has(i)?ARQ.sel.delete(i):ARQ.sel.add(i);arqLista()}});
+async function editarArq(caminho){
+  const r=await rpc('arq.ler_texto',{caminho});if(!r.sucesso)return;
+  const m=document.createElement('div');m.style.cssText='position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;z-index:9';
+  m.innerHTML=`<div class="card" style="width:min(900px,95vw)"><h3>${esc(caminho)}</h3><textarea id="ed_t" style="width:100%;height:60vh;background:#111;color:#eee;font-family:monospace"></textarea><div class="row"><button class="p" id="ed_s">Salvar</button><button id="ed_c">Fechar</button></div></div>`;
+  document.body.appendChild(m);$('#ed_t').value=r.texto;$('#ed_c').onclick=()=>m.remove();
+  $('#ed_s').onclick=async()=>{const x=await rpc('arq.salvar_texto',{caminho,texto:$('#ed_t').value});if(x.sucesso)m.remove()}}
+async function arqEnviar(files){
+  if(!files.length)return;const fd=new FormData();fd.append('destino',ARQ.cwd);
+  for(const f of files){fd.append('rel',f.webkitRelativePath||f.name);fd.append('f',f,f.name)}
+  const r=await (await fetch('/api/admin/arq/enviar',{method:'POST',body:fd})).json();
+  if(r.sucesso===false)toast(r.erro,'e');else toast('Enviando '+files.length+' arquivo(s)…','s');transfPoll()}
+async function transfPoll(){
+  if(ABA!=='arquivos')return;
+  try{const r=await (await fetch('/api/admin/transf')).json();const l=r.transf||[];
+   const el=$('#arq_transf');if(el)el.innerHTML=l.length?l.map(t=>{const p=t.total?Math.min(100,100*t.feito/t.total):(t.estado==='ok'?100:0);
+    if(t.estado!=='ativo'&&!ARQ.vistas.has(t.id)){ARQ.vistas.add(t.id);if(t.dir==='enviar')arqIr(ARQ.cwd,true);
+      toast((t.estado==='ok'?'Concluído: ':'Falhou: ')+t.nome+(t.erro?' — '+t.erro:''),t.estado==='ok'?'s':'e')}
+    return `<div style="margin:6px 0">${t.dir==='enviar'?'⬆':'⬇'} <b>${esc(t.nome)}</b> <span class="mu">${fmt(t.feito)} / ${fmt(t.total)} · ${fmt(t.vel)}/s · ${esc(t.estado)}${t.erro?' — '+esc(t.erro):''}</span>
+     ${t.estado==='ativo'?`<button data-act="tr_cancel" data-id="${t.id}">Cancelar</button>`:''}<div style="background:#111;height:6px;border-radius:3px"><div style="width:${p}%;height:6px;border-radius:3px;background:var(--ac)"></div></div></div>`}).join(''):'nenhuma';
+   if(l.some(t=>t.estado==='ativo'))setTimeout(transfPoll,1000)}catch(e){}}
+
+/* ═════ AÇÕES v4.1 ═════ */
+async function acaoExtra(a,d){
+ if(a.startsWith('dk_')&&await discoAcao(a,d))return true;
+ switch(a){
+  case 'srv_adm':{await fetch('/api/admin/servidor/ativar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:d.id})});ABA='painel';V=-1;$('#conteudo').dataset.tela='';return true}
+  case 'srv_rem':{if(ask('Remover este servidor do cliente?\n\nNada é apagado no servidor; você só deixa de administrá-lo daqui.')){const r=await (await fetch('/api/admin/servidor/remover',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:d.id})})).json();toast(r.mensagem||r.erro,r.sucesso?'s':'e');V=-1}return true}
+  case 'sv_edit':SV.edit=d.id;$('#conteudo').dataset.tela='';desenhar();window.scrollTo(0,0);return true;
+  case 'sv_cancel':SV.edit=null;$('#conteudo').dataset.tela='';desenhar();return true;
+  case 'sv_salvar':await svSalvar();return true;
+  case 'idrrfs':{const r=await rpc('clientes.id_rrfs');if(r.id){$('#idrrfs_box').textContent=r.id;$('#idrrfs_box').dataset.v=r.id}return true}
+  case 'idrrfs_copiar':{const v=$('#idrrfs_box').dataset.v;if(v){navigator.clipboard&&navigator.clipboard.writeText(v);toast('ID RRFS copiado','s')}return true}
+  case 'parear':{const r=await (await fetch('/api/admin/parear',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:$('#parear_id').value})})).json();toast(r.sucesso?r.mensagem:r.erro,r.sucesso?'s':'e');if(r.sucesso){$('#parear_id').value='';V=-1;ABA='servidores'}return true}
+  case 'tun_test':{toast('Testando o túnel…');const r=await (await fetch('/api/admin/testar_tunel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:d.id})})).json();toast(r.sucesso?r.mensagem:('Falha no túnel: '+r.erro),r.sucesso?'s':'e');return true}
+  case 'copiar':navigator.clipboard&&navigator.clipboard.writeText(d.v);toast('Copiado','s');return true;
+  case 'abrir_url':{const r=await (await fetch('/api/admin/abrir_url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:d.u})})).json();if(!r.sucesso)toast(r.erro,'e');return true}
+  case 'ss':{if((d.a==='parar'||d.a==='desativar')&&!ask(d.a+' '+d.n+'?'))return true;await rpc('sisserv.acao',{nome:d.n,acao:d.a});return true}
+  case 'ss_log':ABA='logs';desenhar();$('#lg_fonte').value='servico';$('#lg_un').value=d.n;lerLogs();return true;
+  case 'lg_ler':lerLogs();return true;
+  case 'host':{const n=val('host_n');if(n&&ask('Alterar o nome do servidor para "'+n+'"?'))await rpc('sistema.hostname',{nome:n});return true}
+  case 'arq_ir':arqIr($('#arq_end').value);return true;
+  case 'arq_cd':arqIr(d.p);return true;
+  case 'arq_up':arqIr(ARQ.cwd.replace(/\/[^\/]*$/,'')||'/');return true;
+  case 'arq_ref':arqIr(ARQ.cwd,true);return true;
+  case 'arq_sel':{const i=+d.i;event.target.checked?ARQ.sel.add(i):ARQ.sel.delete(i);arqLista();return true}
+  case 'arq_novo':{const n=prompt('Nome da nova pasta:');if(n){await rpc('arq.criar_pasta',{caminho:ARQ.cwd,nome:n});arqIr(ARQ.cwd,true)}return true}
+  case 'arq_ren':{if(ARQ.sel.size!==1){toast('Selecione um item','e');return true}const it=ARQ.itens[[...ARQ.sel][0]];const n=prompt('Novo nome:',it.n);if(n&&n!==it.n){await rpc('arq.renomear',{caminho:jn(ARQ.cwd,it.n),nome:n});arqIr(ARQ.cwd,true)}return true}
+  case 'arq_copiar':case 'arq_cortar':{if(!ARQ.sel.size){toast('Selecione itens','e');return true}ARQ.clip={modo:a==='arq_copiar'?'copiar':'mover',caminhos:selCam()};arqLista();toast(ARQ.clip.caminhos.length+' item(ns) na área de transferência','s');return true}
+  case 'arq_colar':{if(!ARQ.clip)return true;const r=await rpc(ARQ.clip.modo==='copiar'?'arq.copiar':'arq.mover',{origens:ARQ.clip.caminhos,destino:ARQ.cwd});if(ARQ.clip.modo==='mover')ARQ.clip=null;ARQ.cache.clear();arqIr(ARQ.cwd,true);return true}
+  case 'arq_del':{if(!ARQ.sel.size){toast('Selecione itens','e');return true}const c=selCam();if(ask('EXCLUIR DEFINITIVAMENTE '+c.length+' item(ns)?\n\n'+c.slice(0,8).join('\n'))){await rpc('arq.deletar',{caminhos:c},300);ARQ.cache.clear();arqIr(ARQ.cwd,true)}return true}
+  case 'arq_baixar':{if(!ARQ.sel.size){toast('Selecione itens','e');return true}const r=await (await fetch('/api/admin/arq/baixar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({caminhos:selCam()})})).json();toast(r.mensagem||r.erro,'s');transfPoll();return true}
+  case 'arq_env_arq':$('#arq_fi').click();return true;
+  case 'arq_env_pasta':$('#arq_fd').click();return true;
+  case 'arq_env_local':{const c=val('arq_loc');if(!c)return true;const r=await (await fetch('/api/admin/arq/enviar_local',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({caminhos:[c],destino:ARQ.cwd})})).json();if(r.sucesso===false)toast(r.erro,'e');transfPoll();return true}
+  case 'arq_dest':{const r=await (await fetch('/api/admin/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pasta_downloads:val('arq_dest')})})).json();toast(r.mensagem||r.erro,r.sucesso?'s':'e');return true}
+  case 'arq_abrirpasta':fetch('/api/admin/abrir_pasta',{method:'POST'});return true;
+  case 'tr_cancel':fetch('/api/admin/transf/cancelar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:d.id})});return true;
+ }
+ return false}
+document.addEventListener('keydown',e=>{if(ABA!=='arquivos'||e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA')return;
+  if(e.key==='Delete')acaoExtra('arq_del',{});else if(e.ctrlKey&&e.key==='c')acaoExtra('arq_copiar',{});else if(e.ctrlKey&&e.key==='x')acaoExtra('arq_cortar',{});else if(e.ctrlKey&&e.key==='v')acaoExtra('arq_colar',{});else if(e.key==='F2')acaoExtra('arq_ren',{});else if(e.ctrlKey&&e.key==='a'){e.preventDefault();ARQ.itens.forEach((_,i)=>ARQ.sel.add(i));arqLista()}});
+
+function cartaoParear(){return `<div class="card" style="max-width:640px;margin:40px auto"><h3>Conectar ao servidor</h3>
+ <p>Cole o <b>ID RRFS</b> (204 caracteres) mostrado no final da instalação do servidor (<code>sudo bash instalar.sh id</code>).</p>
+ <textarea id="parear_id" style="width:100%;height:90px;background:#111;color:#eee;font-family:monospace" placeholder="ID RRFS…"></textarea>
+ <div class="row"><button class="p" data-act="parear">Conectar</button></div>
+ <p class="mu">O primeiro cliente é aceito automaticamente. Os próximos precisam de aprovação.</p></div>`}
+
+/* ═════ AÇÕES ═════ */
+const val=id=>{const e=document.getElementById(id);return e?(e.type==='checkbox'?e.checked:e.value):''};
+async function acao(a,d){
+ if(await acaoExtra(a,d))return;
+ switch(a){
+  case 'fw_add':{if(!val('fw_porta')&&!val('fw_ip'))return toast('Informe porta ou IP','e');
+    await rpc('firewall.adicionar',{nome:val('fw_nome')||'Regra',direcao:val('fw_dir'),protocolo:val('fw_proto'),porta:val('fw_porta'),ip:val('fw_ip'),interface:val('fw_if')});break}
+  case 'fw_remover':if(ask('Remover esta regra?'))await rpc('firewall.remover',{id:d.id});break;
+  case 'fw_pausar':await rpc('firewall.pausar',{id:d.id});break;
+  case 'fw_reativar':await rpc('firewall.reativar',{id:d.id});break;
+  case 'fw_reparar':await rpc('firewall.reparar');break;
+  case 'sv_alt':await rpc('tox.servicos.alternar',{id:d.id});break;
+  case 'sv_rem':if(ask('Remover serviço?'))await rpc('tox.servicos.remover',{id:d.id});break;
+  case 'sv_testar':{const r=await rpc('tox.servicos.testar',{id:d.id});if(r.sucesso!==false&&!r.mensagem)toast(JSON.stringify(r).slice(0,300))}break;
+  case 'sv_portas':{const r=await rpc('tox.servicos.portas');$('#sv_res').textContent=JSON.stringify(r.portas||r).slice(0,900);break}
+  case 'rd_add':await rpc('rede.adicionar_wifi',{ssid:val('rd_ssid'),senha:val('rd_senha'),oculta:val('rd_ocu')});$('#rd_senha').value='';break;
+  case 'rd_rem':if(ask('Remover rede salva?'))await rpc('rede.remover',{id:d.id});break;
+  case 'rd_cima':case 'rd_baixo':{const ids=((S.rede||{}).redes||[]).map(r=>r.id),i=+d.i,j=a==='rd_cima'?i-1:i+1;[ids[i],ids[j]]=[ids[j],ids[i]];await rpc('rede.ordenar',{ids});break}
+  case 'rd_abertas':await rpc('rede.abertas',{ativo:$('#rd_ab').checked});break;
+  case 'rd_varrer':{$('#rd_vis').textContent='Procurando…';const r=await rpc('rede.varrer',{},60);
+    $('#rd_vis').innerHTML=(r.redes||[]).map(x=>`<div><a href="#" data-act="rd_pick" data-s="${esc(x.ssid)}">${esc(x.ssid)}</a> <span class="mu">${x.sinal}% ${x.aberta?'· aberta':''}</span></div>`).join('')||'Nenhuma rede encontrada';break}
+  case 'rd_pick':{$('#rd_ssid').value=d.s;break}
+  case 'hw':{const on=event.target.checked,k=d.k,msg={usb_todos:'Bloquear TODAS as portas USB? Teclado/mouse USB deixarão de funcionar.',teclado:'Desativar o teclado, inclusive o do notebook?',mouse:'Desativar mouse/touchpad?',video:'Desativar TODA saída de vídeo (a tela apagará)?'}[k];
+    if(on&&msg&&!ask(msg)){event.target.checked=false;return}await rpc('hardware.definir',{opcao:k,ativo:on});break}
+  case 'usb_sim':await rpc('hardware.usb_permitir',{vidpid:d.v,permitir:true});break;
+  case 'usb_nao':await rpc('hardware.usb_permitir',{vidpid:d.v,permitir:false});break;
+  case 'av_inst':await rpc('antivirus.instalar',{},900);break;
+  case 'av_upd':await rpc('antivirus.atualizar_db',{},600);break;
+  case 'av_scan':await rpc('antivirus.escanear',{caminho:'/',tipo:d.t});break;
+  case 'av_cancel':await rpc('antivirus.cancelar');break;
+  case 'av_rt':await rpc('antivirus.tempo_real',{ativo:event.target.checked});break;
+  case 'av_rest':await rpc('antivirus.restaurar',{id:d.id});carregarQuarentena();break;
+  case 'av_del':if(ask('Excluir definitivamente?')){await rpc('antivirus.excluir',{id:d.id});carregarQuarentena()}break;
+  case 'aa_on':await rpc('selinux.ativar',{},120);break;
+  case 'aa_off':if(ask('Desativar a proteção de processos?'))await rpc('selinux.desativar',{},120);break;
+  case 'aa_p':await rpc('selinux.perfil',{perfil:d.p,acao:d.m});break;
+  case 'cl_ok':await rpc('clientes.aprovar',{chave:d.k});break;
+  case 'cl_no':await rpc('clientes.rejeitar',{chave:d.k});break;
+  case 'cl_rev':if(ask('Revogar o acesso deste cliente?'))await rpc('clientes.revogar',{chave:d.k});break;
+  case 'cl_ren':{const n=prompt('Novo nome:',d.n);if(n)await rpc('clientes.renomear',{chave:d.k,nome:n});break}
+  case 'nospam':if(ask('Gerar novo ID?\n\n• Clientes já conectados NÃO são derrubados (continuam normalmente).\n• O ID antigo deixa de aceitar NOVOS clientes; use o novo ID RRFS para adicionar outros.'))await rpc('tox.nospam.renovar');break;
+  case 'up_agora':await rpc('atualizacoes.executar');break;
+  case 'up_auto':await rpc('atualizacoes.automatico',{ativo:event.target.checked});break;
+  case 'exp':{const r=await rpc('config.exportar',{categorias:[]});if(r.conteudo){const b=new Blob([JSON.stringify(r.conteudo,null,2)],{type:'application/json'});const u=document.createElement('a');u.href=URL.createObjectURL(b);u.download='rrfs_config_export.json';u.click()}break}
+  case 'imp_prev':{const f=$('#imp_arq').files[0];if(!f)return toast('Escolha um arquivo','e');ARQIMP=await f.text();const r=await rpc('config.preview',{conteudo:ARQIMP});if(!r.sucesso)return;PREV=r;
+    $('#imp_res').innerHTML=Object.entries(r.categorias).map(([k,v])=>`<label><input type="checkbox" class="imp_c" value="${esc(k)}" checked> <b>${esc(k)}</b> (${v.total})</label><div class="mu">${v.itens.map(esc).join('<br>')}</div>`).join('')+'<div class="row"><button class="p" data-act="imp_ok">Importar selecionadas</button></div>';break}
+  case 'imp_ok':{const cats=[...document.querySelectorAll('.imp_c:checked')].map(x=>x.value);await rpc('config.importar',{conteudo:ARQIMP,categorias:cats});break}
+ }
+}
+
+const TABS={disco:tDisco,servidores:tServidores,liberados:tLiberados,arquivos:tArquivos,sisserv:tSisserv,logs:tLogs,painel:tPainel,firewall:tFirewall,servicos:tServicos,rede:tRede,fisica:tFisica,antivirus:tAntivirus,apparmor:tApparmor,clientes:tClientes,sistema:tSistema};
+let ULTHTML='';
+function snapCampos(c){const m={};c.querySelectorAll('[id]').forEach(e=>{if(!['INPUT','SELECT','TEXTAREA'].includes(e.tagName)||e.type==='file')return;
+  m[e.id]=e.type==='checkbox'?e.checked:e.value});
+  const f=document.activeElement;return{m,foco:f&&f.id&&c.contains(f)?f.id:null,pos:f&&f.selectionStart!=null?f.selectionStart:null}}
+function restCampos(c,sn){for(const [id,v] of Object.entries(sn.m)){const e=c.querySelector('#'+CSS.escape(id));if(!e)continue;
+  if(e.type==='checkbox')e.checked=v;else e.value=v}
+  if(sn.foco){const e=c.querySelector('#'+CSS.escape(sn.foco));if(e){e.focus();try{if(sn.pos!=null)e.setSelectionRange(sn.pos,sn.pos)}catch(x){}}}}
+function desenhar(){
+  menu();topo();
+  const c=$('#conteudo');
+  if(!META.sessao){c.dataset.tela='';ULTHTML='';if(!$('#parear_id'))c.innerHTML=cartaoParear();return}
+  const fixa=(ABA==='arquivos'||ABA==='logs');
+  if(fixa&&c.dataset.tela===ABA)return;          // essas telas só mudam por ação do usuário
+  const mesma=c.dataset.tela===ABA;
+  const html=(TABS[ABA]||tPainel)();
+  if(mesma&&html===ULTHTML)return;               // nada mudou: não mexe na tela
+  const sn=mesma?snapCampos(c):null;             // mantém o que o usuário digitou
+  c.dataset.tela=ABA;ULTHTML=html;c.innerHTML=html;
+  if(sn)restCampos(c,sn);
+  if(ABA==='arquivos')arqIniciar();
+  if(ABA==='logs')logsIniciar();
+  if(ABA==='servicos')svForm();
+}
+poll();
+</script>
+</body>
+</html>
