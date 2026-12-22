@@ -9,6 +9,8 @@ v4.1: * 2ª camada de criptografia ponta a ponta (cripto_l2.py): X25519 +
         "ID RRFS" (204 caracteres) que o instalador do servidor mostra.
       * Janela nativa (pywebview: funciona em Xorg e Wayland); o
         navegador só abre para os serviços liberados (botão "Abrir").
+v4.2: * administração e painel Serviços/SSH sempre em janela do app (sem
+        cair para o navegador); acha o GTK do sistema mesmo no venv.
       * Gerenciador de arquivos do servidor (upload/download de arquivos
         e pastas, cache de listagem), serviços do Debian, logs, nome do
         servidor.
@@ -85,6 +87,48 @@ import subprocess
 import urllib.request
 from datetime import datetime
 
+def _preparar_gui():
+    """Acha um motor gráfico para a janela nativa: GTK (WebKit2) ou Qt.
+    O venv não enxerga o python3-gi instalado pelo apt, por isso os
+    pacotes do sistema entram NO FIM do sys.path (os do venv têm
+    prioridade). Devolve (motor, erros)."""
+    import glob
+    import importlib
+    erros = []
+
+    def _gtk():
+        import gi
+        gi.require_version("Gtk", "3.0")
+        try:
+            gi.require_version("WebKit2", "4.1")
+        except ValueError:
+            gi.require_version("WebKit2", "4.0")
+        from gi.repository import Gtk, WebKit2  # noqa: F401
+
+    for tentativa in (1, 2):
+        try:
+            _gtk()
+            return "gtk", erros
+        except Exception as e:
+            erros.append(f"GTK: {e}")
+        if tentativa == 1:
+            for pasta in (["/usr/lib/python3/dist-packages"]
+                          + glob.glob("/usr/lib64/python3*/site-packages")
+                          + glob.glob("/usr/lib/python3*/site-packages")):
+                if os.path.isdir(pasta) and pasta not in sys.path:
+                    sys.path.append(pasta)
+            for m in [m for m in sys.modules
+                      if m == "gi" or m.startswith("gi.")]:
+                del sys.modules[m]
+            importlib.invalidate_caches()
+    try:
+        import qtpy.QtWebEngineWidgets  # noqa: F401
+        return "qt", erros
+    except Exception as e:
+        erros.append(f"Qt: {e}")
+    return None, erros
+
+
 def _janela_e_sair():
     """Processo separado só com a janela (pywebview). Não inicia o Tox."""
     base = os.path.dirname(os.path.abspath(__file__))
@@ -94,6 +138,14 @@ def _janela_e_sair():
             token = f.read().strip()
     except OSError:
         sys.exit("Inicie o cliente primeiro (token não encontrado).")
+    painel = "--painel" in sys.argv
+    motor = None
+    if sys.platform.startswith("linux"):
+        # evita janela em branco em algumas placas/containers
+        os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+        motor, erros = _preparar_gui()
+        if motor is None:
+            sys.exit("Sem motor gráfico para a janela:\n  " + "\n  ".join(erros))
     # identidade da janela: o KDE/GNOME (Xorg e Wayland) casam o ícone da
     # barra de tarefas pelo nome do app (app_id / WM_CLASS) -> arquivo
     # .desktop. Definimos o mesmo nome em GTK e Qt.
@@ -128,13 +180,21 @@ def _janela_e_sair():
     import threading as _th
     _th.Thread(target=_vigiar_pai, daemon=True).start()
     import webview
+    try:                       # permite "exportar configuração" na janela
+        webview.settings["ALLOW_DOWNLOADS"] = True
+    except Exception:
+        pass
+    url = f"http://127.0.0.1:2100/admin?t={token}"
+    if painel:
+        url += "&ir=painel"
     webview.create_window(
-        "RRFS Servidores", f"http://127.0.0.1:2100/admin?t={token}",
-        width=1320, height=860, min_size=(960, 600))
+        "RRFS Servidores - Serviços / SSH" if painel else "RRFS Servidores",
+        url, width=1320, height=860, min_size=(960, 600))
     try:
-        webview.start(icon=icone if os.path.exists(icone) else None)
+        webview.start(gui=motor,
+                      icon=icone if os.path.exists(icone) else None)
     except TypeError:                      # pywebview antigo sem 'icon'
-        webview.start()
+        webview.start(gui=motor)
     sys.exit(0)
 
 
@@ -2545,7 +2605,7 @@ def _guarda_admin():
     t = request.args.get("t", "")
     if request.path == "/admin" and t and secrets.compare_digest(
             t, TOKEN_ADMIN):
-        r = redirect("/admin")
+        r = redirect("/" if request.args.get("ir") == "painel" else "/admin")
         r.set_cookie("rrfs_tok", TOKEN_ADMIN, httponly=True,
                      samesite="Strict", max_age=30 * 86400)
         return r
@@ -3002,13 +3062,29 @@ RE_URL_OK = re.compile(
 
 @app.route("/api/admin/abrir_url", methods=["POST"])
 def api_admin_abrir_url():
-    """Abre no NAVEGADOR (só serviços liberados / painel local)."""
+    """Painel local: abre em janela do app. Serviços web liberados
+    (s-<id>.localhost): abrem no navegador."""
     d = request.get_json(force=True, silent=True) or {}
     url = str(d.get("url", ""))
     if not RE_URL_OK.match(url):
         return jsonify({"sucesso": False, "erro": "URL não permitida"})
-    import webbrowser
-    webbrowser.open(url)
+    if url.startswith(f"http://127.0.0.1:{PORTA_LOCAL}"):
+        _abrir_servicos()
+    else:
+        import webbrowser
+        webbrowser.open(url)
+    return jsonify({"sucesso": True})
+
+
+@app.route("/api/janela", methods=["POST"])
+def api_janela():
+    """Usado pelo executar.sh quando o cliente já está rodando."""
+    if (request.host or "").lower() not in HOSTS_OK:
+        return Response("Host inválido", status=403)
+    t = request.headers.get("X-RRFS-Token", "")
+    if not secrets.compare_digest(t.encode(), TOKEN_ADMIN.encode()):
+        return Response("Acesso negado", status=403)
+    _abrir_painel()
     return jsonify({"sucesso": True})
 
 
@@ -3087,7 +3163,9 @@ def _atualizar_icone_tray():
         pass
 
 
-_proc_janela = None
+_proc_janela = None      # administração
+_proc_painel = None      # serviços / SSH
+_trava_janela = threading.Lock()
 
 
 def _instalar_atalho_linux():
@@ -3113,10 +3191,16 @@ def _instalar_atalho_linux():
         pasta_app = os.path.join(home, ".local", "share", "applications")
         os.makedirs(pasta_app, exist_ok=True)
         caminho = os.path.join(pasta_app, "rrfs-cliente.desktop")
+        base = os.path.dirname(os.path.abspath(__file__))
+        lancador = os.path.join(base, "executar.sh")
+        if os.path.exists(lancador):     # funciona também fora do distrobox
+            comando = f'/usr/bin/env bash "{lancador}"'
+        else:
+            comando = f"{sys.executable} {os.path.abspath(__file__)}"
         conteudo = (
             "[Desktop Entry]\nType=Application\nName=RRFS Servidores\n"
             "Comment=Administracao remota via Tox\n"
-            f"Exec={sys.executable} {os.path.abspath(__file__)}\n"
+            f"Exec={comando}\n"
             f"Path={os.path.dirname(os.path.abspath(__file__))}\n"
             "Icon=rrfs-cliente\nTerminal=false\nCategories=Network;System;\n"
             "StartupWMClass=rrfs-cliente\nStartupNotify=false\n")
@@ -3141,61 +3225,81 @@ def _instalar_atalho_linux():
         log.exception("atalho linux")
 
 
-def _tem_webview():
-    import importlib.util
-    return importlib.util.find_spec("webview") is not None
+def _avisar(texto):
+    """Notificação na área de trabalho (bandeja ou notify-send)."""
+    log.error(texto)
+    try:
+        if _tray_icon is not None and _tray_icon.HAS_NOTIFICATION:
+            _tray_icon.notify(texto, "RRFS Servidores")
+            return
+    except Exception:
+        log.debug("notificação pela bandeja falhou", exc_info=True)
+    for cmd in (["notify-send"], ["distrobox-host-exec", "notify-send"]):
+        if shutil.which(cmd[0]):
+            try:
+                if subprocess.run(cmd + ["RRFS Servidores", texto],
+                                  timeout=10).returncode == 0:
+                    return
+            except Exception:
+                pass
 
 
-def _abrir_navegador():
-    import webbrowser
-    log.info("Abrindo a administração no navegador.")
-    webbrowser.open(url_admin())
+AJUDA_JANELA = ("No container: sudo apt install python3-gi python3-gi-cairo "
+                "gir1.2-gtk-3.0 gir1.2-webkit2-4.1")
 
 
 def _vigiar_janela(proc):
-    """Se a janela nativa morrer logo ao abrir (faltam GTK/Qt/WebKit),
-    cai para o navegador, para o administrador nunca ficar sem painel."""
-    global _proc_janela
+    """Se a janela morrer logo ao abrir, avisa o motivo (não usa o
+    navegador)."""
+    global _proc_janela, _proc_painel
     try:
         rc = proc.wait(10)
     except Exception:
         return                      # continua aberta: tudo certo
     if rc != 0:
-        log.error("Janela nativa falhou (código %s). Veja %s",
-                  rc, ARQ_JANELA_LOG)
         if _proc_janela is proc:
             _proc_janela = None     # não encerra o cliente
-        _abrir_navegador()
+        if _proc_painel is proc:
+            _proc_painel = None
+        _avisar(f"A janela não abriu (código {rc}). {AJUDA_JANELA}. "
+                f"Detalhes: {ARQ_JANELA_LOG}")
+
+
+def _abrir_janela(painel=False):
+    """Abre a janela nativa do app (administração ou serviços/SSH)."""
+    global _proc_janela, _proc_painel
+    try:
+        with _trava_janela:
+            proc = _proc_painel if painel else _proc_janela
+            if proc is not None and proc.poll() is None:
+                return                   # já aberta
+            cmd = [sys.executable, os.path.abspath(__file__), "--janela",
+                   f"--pai={os.getpid()}"]
+            if painel:
+                cmd.append("--painel")
+            with open(ARQ_JANELA_LOG, "ab") as logf:
+                proc = subprocess.Popen(cmd, stdout=logf, stderr=logf)
+            if painel:
+                _proc_painel = proc
+            else:
+                _proc_janela = proc
+        threading.Thread(target=_vigiar_janela, args=(proc,),
+                         daemon=True, name="VigiaJanela").start()
+    except Exception:
+        log.exception("abrir_janela")
+        _avisar(f"Não consegui abrir a janela. Veja {ARQ_JANELA_LOG}")
 
 
 def _abrir_painel(icon=None, item=None):
-    """Janela nativa (Xorg/Wayland/Windows). Sem pywebview ou se ela
-    falhar: abre o navegador."""
-    global _proc_janela
-    try:
-        if _tem_webview():
-            if _proc_janela is not None and _proc_janela.poll() is None:
-                return                   # já aberta
-            import subprocess as sp
-            logf = open(ARQ_JANELA_LOG, "ab")
-            _proc_janela = sp.Popen(
-                [sys.executable, os.path.abspath(__file__), "--janela",
-                 f"--pai={os.getpid()}"],
-                stdout=logf, stderr=logf)
-            threading.Thread(target=_vigiar_janela, args=(_proc_janela,),
-                             daemon=True, name="VigiaJanela").start()
-        else:
-            _abrir_navegador()
-    except Exception:
-        log.exception("abrir_painel")
-        _abrir_navegador()
+    _abrir_janela(painel=False)
 
 
 def _esperar_sem_tray():
     """Sem ícone de bandeja: fechar a janela encerra o cliente."""
     while True:
         time.sleep(1)
-        if _proc_janela is not None and _proc_janela.poll() is not None:
+        abertas = [p for p in (_proc_janela, _proc_painel) if p is not None]
+        if abertas and all(p.poll() is not None for p in abertas):
             try:
                 notox.parar()
             finally:
@@ -3203,21 +3307,20 @@ def _esperar_sem_tray():
 
 
 def _abrir_servicos(icon=None, item=None):
-    import webbrowser
-    webbrowser.open(f"http://127.0.0.1:{PORTA_LOCAL}/")
+    _abrir_janela(painel=True)
 
 
 def _fechar_janela():
-    p = _proc_janela
-    if p is not None and p.poll() is None:
-        try:
-            p.terminate()
-            p.wait(3)
-        except Exception:
+    for p in (_proc_janela, _proc_painel):
+        if p is not None and p.poll() is None:
             try:
-                p.kill()
+                p.terminate()
+                p.wait(3)
             except Exception:
-                pass
+                try:
+                    p.kill()
+                except Exception:
+                    pass
 
 
 def _sair(icon=None, item=None):

@@ -10,3 +10,4 @@ cryptography>=42.0.0
 # Windows: usa o WebView2 do Edge (já vem no Windows 10/11).
 pywebview>=5.0
 # libtoxcore no PC (Linux: apt install libtoxcore-dev | Windows: toxcore.dll ao lado do cliente_tox.py)
+# sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1
