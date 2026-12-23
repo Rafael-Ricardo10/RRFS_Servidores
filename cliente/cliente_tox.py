@@ -2596,9 +2596,10 @@ def _gravar_url():
 
 @app.before_request
 def _guarda_admin():
-    if not (request.path.startswith("/admin")
-            or request.path.startswith("/api/admin")
-            or request.path in ("/login", "/api/login", "/api/logout")):
+    # TUDO no endereço local exige o token (inclusive o painel "/", o
+    # terminal /ws/ssh e /api/estado): sites abertos no navegador não podem
+    # usar o túnel. /api/janela confere o próprio cabeçalho.
+    if request.path.startswith("/static/") or request.path == "/api/janela":
         return None
     if (request.host or "").lower() not in HOSTS_OK:       # DNS rebinding
         return Response("Host inválido", status=403)
@@ -2615,7 +2616,8 @@ def _guarda_admin():
             "Acesso negado. Abra a administração pelo ícone da bandeja "
             "(\"Administrar servidor\") ou pelo arquivo abrir_admin.url.",
             status=403)
-    if request.method == "POST":
+    if (request.method == "POST"
+            or request.headers.get("Upgrade", "").lower() == "websocket"):
         origem = request.headers.get("Origin", "")
         if origem and origem.replace("http://", "") not in HOSTS_OK:
             return Response("Origem inválida", status=403)
@@ -3248,6 +3250,14 @@ AJUDA_JANELA = ("No container: sudo apt install python3-gi python3-gi-cairo "
                 "gir1.2-gtk-3.0 gir1.2-webkit2-4.1")
 
 
+def _alerta_boot(texto):
+    """Pergunta urgente do desbloqueio: notifica e abre a janela."""
+    def _tarefa():
+        _abrir_painel()
+        _avisar(texto)
+    threading.Thread(target=_tarefa, daemon=True).start()
+
+
 def _vigiar_janela(proc):
     """Se a janela morrer logo ao abrir, avisa o motivo (não usa o
     navegador)."""
@@ -3395,7 +3405,11 @@ def main():
         desbloqueio_boot.registrar(
             app, chamar_rpc, _carregar_nos,
             os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "dados_tox_cliente"))
+                         "dados_tox_cliente"),
+            lambda: (config["servidor_ativo"],
+                     {x["id"]: x.get("nome") for x in
+                      (config["servidores"] or [])}),
+            _alerta_boot)
     except Exception:
         log.exception("desbloqueio de boot indisponível")
 

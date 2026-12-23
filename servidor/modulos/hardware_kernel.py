@@ -418,7 +418,9 @@ class HardwareManager:
         cfg[opcao] = bool(ativo)
         try:
             aplicar(cfg)
-            _instalar_persistencia(cfg)
+            from modulos import boot_hash
+            with boot_hash.autorizada():
+                _instalar_persistencia(cfg)
             _salvar_cfg(cfg)
         except Exception as e:
             logger.error(f"hardware definir: {e}")

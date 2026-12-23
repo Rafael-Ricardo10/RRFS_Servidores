@@ -40,7 +40,8 @@ verificar_origem() {
     for f in rrfs_servidor.py requirements.txt modulos/tox_remoto.py modulos/firewall_ufw.py \
              modulos/rpc.py modulos/estado.py modulos/rede_wifi.py modulos/hardware_kernel.py \
              modulos/atualizacoes.py modulos/antivirus.py modulos/selinux.py modulos/config_io.py \
-             modulos/utils.py modulos/cripto_l2.py modulos/farol_lan.py modulos/arquivos.py modulos/servicos_sistema.py modulos/disco_luks.py; do
+             modulos/utils.py modulos/cripto_l2.py modulos/farol_lan.py modulos/arquivos.py modulos/servicos_sistema.py modulos/disco_luks.py \
+             modulos/disco_remoto.py modulos/usuarios.py modulos/tpm_medido.py modulos/boot_hash.py modulos/energia.py; do
         if [ ! -f "${SOURCE_DIR}/${f}" ]; then erro "Arquivo ausente no pacote: ${f}"; faltando=1; fi
     done
     [ "${faltando}" -eq 0 ]
@@ -79,8 +80,8 @@ perguntar_ssh() {
     echo ""
     warn "O RRFS ativa o UFW com política 'deny incoming' e 'deny outgoing'."
     warn "Se você administra este servidor por SSH, novas conexões seriam bloqueadas."
-    read -rp "  Liberar SSH (${porta}/tcp) no UFW agora? [S/n]: " r
-    if [[ ! "${r}" =~ ^[Nn]$ ]]; then
+    read -rp "  Liberar SSH (${porta}/tcp) no UFW agora? [s/N]: " r
+    if [[ "${r}" =~ ^[Ss]$ ]]; then
         if ufw allow "${porta}/tcp" >/dev/null 2>&1; then
             log "Regra criada: allow ${porta}/tcp"
         else
@@ -227,7 +228,7 @@ verificar_dep_sistema() {
     # apparmor*: proteção de processos | udev: bloqueio USB/teclado/mouse/vídeo
     local pacotes=(python3 python3-pip python3-venv openssl ufw iproute2 curl iputils-ping
                    iptables procps logrotate ca-certificates network-manager wireless-tools
-                   needrestart apparmor apparmor-utils udev cron openssh-server cryptsetup)
+                   needrestart apparmor apparmor-utils udev cron openssh-server cryptsetup sudo)
     local instalar=() pkg
     for pkg in "${pacotes[@]}"; do
         dpkg -s "${pkg}" >/dev/null 2>&1 || instalar+=("${pkg}")

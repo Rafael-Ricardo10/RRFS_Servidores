@@ -10,6 +10,8 @@ import logging
 import subprocess
 import threading
 
+from modulos import boot_hash
+
 logger = logging.getLogger('RRFS.Luks')
 
 CFG_DIR = '/etc/rrfs-luks'
@@ -238,8 +240,9 @@ class DiscoLuks:
         return rc == 0, err.strip()
 
     def _update_initramfs(self):
-        rc, _, err = _run(['update-initramfs', '-u', '-k', 'all'],
-                          timeout=900)
+        with boot_hash.autorizada():     # alteração feita pelo RRFS
+            rc, _, err = _run(['update-initramfs', '-u', '-k', 'all'],
+                              timeout=900)
         return rc == 0, err.strip()
 
     def _pre(self, senha):
@@ -308,7 +311,8 @@ class DiscoLuks:
             return 0
         novo, n = self._grub_corrigir_texto(texto)
         if n:
-            _escrever(GRUB_CFG, novo, 0o444)
+            with boot_hash.autorizada():
+                _escrever(GRUB_CFG, novo, 0o444)
         return n
 
     def remover_antigo(self):
@@ -357,7 +361,8 @@ class DiscoLuks:
                 'motivo': det['motivo'], 'ativo': bool(self.cfg.get('remoto')),
                 'redes_boot': self.cfg.get('redes_boot', []),
                 'redes_fora': self.cfg.get('redes_fora', []),
-                'eventos': list(self._eventos)}
+                'eventos': list(self._eventos),
+                'boot_ok': boot_hash.confere()}
 
 
 if __name__ == '__main__':

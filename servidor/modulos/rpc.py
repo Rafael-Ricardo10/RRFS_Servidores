@@ -21,7 +21,7 @@ from modulos import disco_remoto
 
 logger = logging.getLogger('RRFS.RPC')
 
-VERSAO = '4.5'
+VERSAO = '4.8'
 
 
 # ══════════════════════════════════════════════════════════
@@ -111,7 +111,8 @@ TOPICOS_DO_NS = {
     'rede': ('rede',), 'atualizacoes': ('atualizacoes',),
     'config': ('firewall', 'servicos', 'antivirus', 'rede'),
     'sisserv': ('servicos_sys',), 'sistema': ('sistema',),
-    'disco': ('disco',),
+    'disco': ('disco',), 'usuarios': ('usuarios',),
+    'energia': ('energia',),
 }
 
 
@@ -278,8 +279,33 @@ class RPC:
                 c.disco, tox._carregar_nos(), a),
             'disco.remoto_renovar': lambda a: disco_remoto.renovar(
                 c.disco, a),
+            'disco.boot_aprovar': lambda a: disco_remoto.aprovar_boot(
+                c.disco, a),
+            'disco.chave_trocar': lambda a: disco_remoto.chave_trocar(
+                c.disco, a),
+            'disco.chave_confirmar': lambda a: disco_remoto.chave_confirmar(
+                c.disco, a),
+            'disco.remoto_medidas': lambda a: disco_remoto.medidas(
+                c.disco, a),
             'disco.remoto_desativar': lambda a: disco_remoto.desativar(
                 c.disco, a),
+            # ── energia ──
+            'energia.definir':   lambda a: c.energia.definir(
+                bool(g(a, 'ativo', False))),
+            # ── usuários do Debian ──
+            'usuarios.criar':    lambda a: c.usuarios.criar(
+                g(a, 'nome', ''), g(a, 'senha', ''), g(a, 'sudo', False)),
+            'usuarios.senha':    lambda a: c.usuarios.senha(
+                g(a, 'nome', ''), g(a, 'senha', '')),
+            'usuarios.remover':  lambda a: c.usuarios.remover(
+                g(a, 'nome', ''), bool(g(a, 'apagar_pasta', False))),
+            'usuarios.grupo':    lambda a: c.usuarios.grupo(
+                g(a, 'nome', ''), g(a, 'grupo', ''),
+                bool(g(a, 'ativo', False))),
+            'usuarios.bloquear': lambda a: c.usuarios.bloquear(
+                g(a, 'nome', ''), bool(g(a, 'bloquear', True))),
+            'usuarios.pasta':    lambda a: c.usuarios.pasta(
+                g(a, 'nome', ''), str(g(a, 'modo', ''))),
             # ── utilidades ──
             'sistema.ping':      lambda a: {'sucesso': True,
                                             'ts': int(time.time())},

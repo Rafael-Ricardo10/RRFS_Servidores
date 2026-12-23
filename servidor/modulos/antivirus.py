@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Antivírus ClamAV - RRFS Servidores v2.1
+Antivírus ClamAV - RRFS Servidores v2.2
 
 v2.1 (correções):
   - GRAVE: o scan antigo tratava QUALQUER falha do clamscan (timeout de
@@ -29,8 +29,13 @@ v2.1 (correções):
     erros do freshclam são informados; instalação sem internet não
     tenta subir o clamd sem banco.
   - Novo: cancelar_scan(); caminhos validados.
-  - Observação: "proteção em tempo real" aqui = daemon clamd ativo
-    (varreduras mais rápidas). Não há monitoramento on-access.
+
+v2.2:
+  - Liga sozinho: instala, baixa o banco e ativa a proteção, sem o
+    administrador clicar em nada (só fica desligada se ele desligar).
+  - Tempo real de verdade: clamonacc (on-access/fanotify) verifica os
+    arquivos criados/abertos e move os infectados para a quarentena.
+    Não bloqueia o acesso (se o scanner travar, o servidor não trava).
 """
 
 import os
@@ -41,6 +46,7 @@ import time
 import uuid
 import shlex
 import shutil
+import filecmp
 import logging
 import tempfile
 import threading
@@ -60,6 +66,16 @@ TAM_LOTE_CLAMSCAN = 3000
 MAX_ENTRADAS_CACHE = 300000
 MAX_FALHAS_SEGUIDAS = 3
 
+CLAMD_CONF = '/etc/clamav/clamd.conf'
+MARCA_CONF = '# RRFS-CONF 2'
+UNIDADE_ONACC = '/etc/systemd/system/rrfs-clamonacc.service'
+LOG_ONACC = '/var/log/clamav/clamonacc.log'
+# o daemon guarda o banco na RAM (~1,3 GB); abaixo disso não é seguro
+RAM_MINIMA_KB = 2800000
+PASTAS_TEMPO_REAL = ('/home', '/root', '/tmp', '/var/tmp', '/DATA')
+APT = ('DEBIAN_FRONTEND=noninteractive apt-get '
+       '-o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confold ')
+
 _ENV = {
     'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
     'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8',
@@ -73,6 +89,7 @@ class AntivirusManager:
         'protecao_tempo_real':  False,
         'caminhos_extras':      ['/DATA'],
         'scan_semanal':         True,
+        'tempo_real_desligado': False,   # só o administrador muda
         'scan_diario_dirs':     ['/tmp', '/var/tmp', '/home',
                                  '/root', '/DATA'],
         'ultimo_scan_completo': '',
@@ -95,6 +112,8 @@ class AntivirusManager:
         self._scan_info   = {}
         self._lock        = threading.RLock()
         self._info_cache  = {'stamp': None, 'info': None}
+        self._preparo     = threading.Lock()
+        self._situacao    = ''
 
         os.makedirs(os.path.dirname(self._cfg_path), exist_ok=True)
         os.makedirs(self._q_path, mode=0o700, exist_ok=True)
@@ -182,8 +201,12 @@ class AntivirusManager:
                 'instalado':            instalado,
                 'daemon_ativo':         daemon_ativo,
                 'freshclam_ativo':      freshclam_ativo,
-                'protecao_tempo_real':  self._config.get(
-                    'protecao_tempo_real', False),
+                'protecao_tempo_real':  (instalado and daemon_ativo and
+                                         self._servico_ativo(
+                                             'rrfs-clamonacc')),
+                'tempo_real_desligado': self._config.get(
+                    'tempo_real_desligado', False),
+                'situacao':             self._situacao,
                 'versao_clamav':        db_info.get('versao', '--'),
                 'banco_virus':          db_info.get('banco', '--'),
                 'ultima_atualizacao':   db_info.get(
@@ -262,12 +285,17 @@ class AntivirusManager:
     # ══════════════════════════════════════════════════════
 
     def instalar(self):
+        with self._preparo:
+            return self._instalar()
+
+    def _instalar(self):
         try:
-            r = executar_comando(
-                'DEBIAN_FRONTEND=noninteractive apt-get install -y '
-                'clamav clamav-daemon clamav-freshclam clamav-base',
-                timeout=600
-            )
+            pacotes = 'clamav clamav-daemon clamav-freshclam clamav-base'
+            r = executar_comando(f'{APT} install -y {pacotes}', timeout=900)
+            if not r['sucesso']:
+                executar_comando(f'{APT} update', timeout=600)
+                r = executar_comando(f'{APT} install -y {pacotes}',
+                                     timeout=900)
             if not r['sucesso']:
                 return {'sucesso': False,
                         'erro': 'Falha ao instalar ClamAV: '
@@ -352,7 +380,7 @@ class AntivirusManager:
 
     def _criar_diretorios(self):
         for d in ('/run/clamav', '/var/log/clamav', DB_DIR,
-                  self._q_path):
+                  f'{DB_DIR}/rrfs-tmp', self._q_path):
             try:
                 os.makedirs(d, exist_ok=True)
             except Exception as e:
@@ -384,8 +412,9 @@ class AntivirusManager:
                 '/etc/apparmor.d/local/usr.sbin.clamd': (
                     '# RRFS - permissões extras clamd\n'
                     '/run/clamav/ rw,\n/run/clamav/** rw,\n'
-                    f'{q}/ rw,\n{q}/** rw,\n'
-                    '/DATA/ r,\n/DATA/** r,\n'),
+                    f'{q}/ rw,\n{q}/** rw,\n' +
+                    ''.join(f'{d}/ r,\n{d}/** r,\n'
+                            for d in self._pastas_tempo_real())),
             }
             for arq, conteudo in perfis.items():
                 with open(arq, 'w') as f:
@@ -420,6 +449,7 @@ Checks 24
 ConnectTimeout 30
 ReceiveTimeout 300
 Bytecode true
+NotifyClamd /etc/clamav/clamd.conf
 """
             with open('/etc/clamav/freshclam.conf', 'w') as f:
                 f.write(conf)
@@ -432,9 +462,12 @@ Bytecode true
         removidas as obsoletas, ex.: ScanSWF). Socket 660, sem TCP."""
         try:
             q = re.escape(self._q_path)
+            os.makedirs(f'{DB_DIR}/rrfs-tmp', mode=0o700, exist_ok=True)
+            shutil.chown(f'{DB_DIR}/rrfs-tmp', 'clamav', 'clamav')
             conf = f"""\
 # RRFS - ClamAV Daemon
 # Gerado automaticamente - nao edite manualmente
+{MARCA_CONF}
 LocalSocket /run/clamav/clamd.ctl
 LocalSocketGroup clamav
 LocalSocketMode 660
@@ -449,7 +482,7 @@ PidFile /run/clamav/clamd.pid
 DatabaseDirectory /var/lib/clamav
 SelfCheck 600
 User clamav
-AllowSupplementaryGroups true
+TemporaryDirectory {DB_DIR}/rrfs-tmp
 MaxScanSize 100M
 MaxFileSize 25M
 MaxRecursion 10
@@ -461,9 +494,20 @@ ExcludePath ^/run/
 ExcludePath ^/var/lib/docker/
 ExcludePath ^{q}/
 """
-            with open('/etc/clamav/clamd.conf', 'w') as f:
+            if self._ram_kb() < 8000000:    # recarga sem dobrar a RAM
+                conf += 'ConcurrentDatabaseReload no\n'
+            conf += ('OnAccessPrevention no\n'
+                     'OnAccessExtraScanning yes\n'
+                     'OnAccessExcludeUname clamav\n'
+                     'OnAccessMaxFileSize 25M\n')
+            for d in self._pastas_tempo_real():
+                conf += f'OnAccessIncludePath {d}\n'
+            for d in (self.base_dir, '/var/lib/docker'):
+                if os.path.isdir(d):
+                    conf += f'OnAccessExcludePath {d}\n'
+            with open(CLAMD_CONF, 'w') as f:
                 f.write(conf)
-            os.chmod('/etc/clamav/clamd.conf', 0o644)
+            os.chmod(CLAMD_CONF, 0o644)
         except Exception as e:
             logger.error(f"av _configurar_daemon: {e}")
 
@@ -755,16 +799,26 @@ ExcludePath ^{q}/
         """Inclui arquivos movidos pelo cron (--move), sem metadados."""
         conhecidos = {m.get('arquivo_q') for m in meta}
         mudou = False
+        vistos = self._deteccoes_tempo_real()
         try:
-            for nome in os.listdir(self._q_path):
+            for nome in sorted(os.listdir(self._q_path), key=len):
                 p = os.path.join(self._q_path, nome)
-                if p in conhecidos or not os.path.isfile(p):
+                if (nome.startswith('.') or p in conhecidos
+                        or not os.path.isfile(p)):
                     continue
+                os.chmod(p, 0o600)
+                # o monitor pode ver o mesmo arquivo duas vezes e deixar
+                # uma segunda cópia "(deleted)" idêntica
+                if ' (deleted)' in nome and self._ha_copia(p):
+                    os.remove(p)
+                    continue
+                orig, virus = vistos.get(
+                    nome, ('', 'Detectado por scan agendado'))
                 meta.append({
                     'id':           uuid.uuid4().hex[:8],
-                    'arquivo_orig': '',
+                    'arquivo_orig': orig,
                     'arquivo_q':    p,
-                    'virus':        'Detectado por scan agendado',
+                    'virus':        virus,
                     'data':         datetime.fromtimestamp(
                         os.path.getmtime(p)).isoformat(),
                     'tamanho':      os.path.getsize(p),
@@ -775,6 +829,37 @@ ExcludePath ^{q}/
         if mudou:
             self._salvar_quarentena_meta(meta)
         return meta
+
+    def _deteccoes_tempo_real(self):
+        """{nome na quarentena: (caminho original, vírus)} pelo log."""
+        virus, achados = {}, {}
+        try:
+            with open(LOG_ONACC, 'rb') as f:
+                f.seek(max(0, os.path.getsize(LOG_ONACC) - 200000))
+                texto = f.read().decode('utf-8', 'replace')
+            for linha in texto.splitlines():
+                m = re.search(r'(/.+?): (\S+) FOUND', linha)
+                if m:
+                    virus[m.group(1)] = m.group(2)
+                    continue
+                m = re.search(r"(/.+?): moved to '(.+)'", linha)
+                if m and m.group(1) in virus:
+                    achados[os.path.basename(m.group(2))] = (
+                        m.group(1), virus[m.group(1)])
+        except OSError:
+            pass
+        return achados
+
+    def _ha_copia(self, caminho):
+        """Há outro arquivo igual já na quarentena?"""
+        for outro in os.listdir(self._q_path):
+            p = os.path.join(self._q_path, outro)
+            if (p != caminho and not outro.startswith('.')
+                    and ' (deleted)' not in outro
+                    and os.path.isfile(p)
+                    and filecmp.cmp(p, caminho, shallow=False)):
+                return True
+        return False
 
     def listar_quarentena(self):
         with self._lock:
@@ -801,6 +886,11 @@ ExcludePath ^{q}/
                     if os.path.exists(orig):
                         return {'sucesso': False,
                                 'erro': 'Já existe um arquivo no destino'}
+                    if self._servico_ativo('rrfs-clamonacc'):
+                        return {'sucesso': False,
+                                'erro': ('A proteção em tempo real moveria o '
+                                         'arquivo de novo. Desligue-a para '
+                                         'restaurar (falso positivo).')}
                     os.makedirs(os.path.dirname(orig), exist_ok=True)
                     shutil.move(arq_q, orig)
                     meta.pop(i)
@@ -835,38 +925,173 @@ ExcludePath ^{q}/
             logger.error(f"av remover_quarentena: {e}")
             return {'sucesso': False, 'erro': str(e)}
 
-    # ── proteção "tempo real" (daemon) ────────────────────
+    # ── proteção em tempo real (daemon + clamonacc) ───────
+
+    def _ram_kb(self):
+        try:
+            with open('/proc/meminfo') as f:
+                return int(f.readline().split()[1])
+        except Exception:
+            return 0
+
+    def _pastas_tempo_real(self):
+        pastas = []
+        for d in list(PASTAS_TEMPO_REAL) + \
+                self._config.get('caminhos_extras', []):
+            d = os.path.normpath(d)
+            if (os.path.isdir(d) and d != '/' and '\n' not in d
+                    and ' ' not in d and not self._excluido(d)
+                    and d not in pastas):
+                pastas.append(d)
+        return pastas
+
+    def _conf_atual(self):
+        try:
+            with open(CLAMD_CONF, encoding='utf-8') as f:
+                return MARCA_CONF in f.read()
+        except OSError:
+            return False
+
+    def _escrever_unidade(self):
+        unidade = (
+            '[Unit]\n'
+            'Description=RRFS - antivirus em tempo real\n'
+            'Requires=clamav-daemon.service\n'
+            'After=clamav-daemon.service\n'
+            '\n[Service]\n'
+            'Type=simple\n'
+            'ExecStart=/usr/sbin/clamonacc --foreground --fdpass --wait '
+            f'--ping=240 --move={self._q_path} --log={LOG_ONACC} '
+            f'--config-file={CLAMD_CONF}\n'
+            'Restart=always\n'
+            'RestartSec=30\n'
+            'Nice=5\n'
+            '\n[Install]\n'
+            'WantedBy=multi-user.target\n')
+        with open(UNIDADE_ONACC, 'w') as f:
+            f.write(unidade)
+        with open('/etc/sysctl.d/60-rrfs-antivirus.conf', 'w') as f:
+            f.write('fs.inotify.max_user_watches=524288\n')
+        executar_comando('sysctl -q fs.inotify.max_user_watches=524288',
+                         timeout=10)
+        # evita dois monitores ao mesmo tempo
+        executar_comando('systemctl disable --now clamav-clamonacc '
+                         '2>/dev/null', timeout=30)
+        executar_comando('systemctl daemon-reload', timeout=30)
+
+    def _ligar_tempo_real(self):
+        if not self._tem_banco():
+            return 'Sem banco de vírus. Atualize o banco primeiro.'
+        if self._ram_kb() < RAM_MINIMA_KB:
+            return ('Pouca memória RAM (menos de 3 GB) para a proteção '
+                    'em tempo real. Ficam as varreduras agendadas.')
+        if not self._conf_atual():
+            self._criar_diretorios()
+            self._corrigir_permissoes_clamav()
+            self._configurar_tmpfiles()
+            self._ajustar_apparmor_clamav()
+            self._configurar_systemd_overrides()
+            self._configurar_freshclam()
+            self._configurar_daemon()
+            executar_comando('systemctl daemon-reload', timeout=30)
+            executar_comando('systemctl stop clamav-daemon', timeout=60)
+        self._escrever_unidade()
+        executar_comando('systemctl enable clamav-freshclam clamav-daemon '
+                         'rrfs-clamonacc', timeout=30)
+        executar_comando('systemctl start clamav-freshclam', timeout=60)
+        # clamd leva até ~1-2 min para carregar o banco em SBC
+        executar_comando('systemctl start clamav-daemon', timeout=300)
+        if not self._daemon_ativo():
+            return ('O daemon não iniciou. Veja '
+                    '/var/log/clamav/clamav.log')
+        if not self._servico_ativo('rrfs-clamonacc'):
+            executar_comando('systemctl restart rrfs-clamonacc', timeout=60)
+            time.sleep(5)
+        if not self._servico_ativo('rrfs-clamonacc'):
+            return ('O monitor em tempo real não iniciou. Veja '
+                    f'{LOG_ONACC}')
+        return ''
 
     def configurar_protecao_tempo_real(self, ativo):
         try:
-            if ativo:
-                if not self._tem_banco():
-                    return {'sucesso': False,
-                            'erro': ('Sem banco de vírus. Atualize o '
-                                     'banco primeiro.')}
-                executar_comando('systemctl enable clamav-daemon',
-                                 timeout=15)
-                # clamd leva até ~1-2 min para carregar o banco em SBC
-                executar_comando('systemctl start clamav-daemon',
-                                 timeout=240)
-                if not self._daemon_ativo():
-                    return {'sucesso': False,
-                            'erro': ('O daemon não iniciou. Veja '
-                                     '/var/log/clamav/clamav.log')}
-            else:
-                executar_comando('systemctl stop clamav-daemon',
-                                 timeout=60)
-                executar_comando('systemctl disable clamav-daemon',
-                                 timeout=15)
-            self._config['protecao_tempo_real'] = bool(ativo)
-            self._salvar_config()
-            msg = ('Daemon ClamAV ativado (varreduras mais rápidas). '
-                   'Não monitora acessos em tempo real.'
-                   if ativo else 'Daemon ClamAV desativado.')
-            return {'sucesso': True, 'mensagem': msg}
+            with self._preparo:
+                self._config['tempo_real_desligado'] = not ativo
+                self._config['protecao_tempo_real'] = bool(ativo)
+                self._salvar_config()
+                if ativo:
+                    erro = self._ligar_tempo_real()
+                    self._situacao = erro
+                    if erro:
+                        return {'sucesso': False, 'erro': erro}
+                    return {'sucesso': True,
+                            'mensagem': 'Proteção em tempo real ativada.'}
+                executar_comando('systemctl disable --now rrfs-clamonacc '
+                                 'clamav-daemon', timeout=90)
+                self._situacao = ''
+            return {'sucesso': True,
+                    'mensagem': ('Proteção em tempo real desativada. As '
+                                 'varreduras agendadas continuam.')}
         except Exception as e:
             logger.error(f"av protecao_tempo_real: {e}")
             return {'sucesso': False, 'erro': str(e)}
+
+    # ── ativação automática ───────────────────────────────
+
+    def _completo(self):
+        return (self._clamav_instalado() and
+                os.path.exists('/usr/sbin/clamonacc') and
+                shutil.which('freshclam') is not None)
+
+    def garantir(self):
+        """Deixa o antivírus instalado, atualizado e vigiando.
+        Retorna True quando não há nada pendente."""
+        try:
+            if not self._completo():
+                self._situacao = 'instalando o antivírus...'
+                r = self.instalar()
+                if not r.get('sucesso'):
+                    self._situacao = (r.get('erro') or
+                                      'falha ao instalar')[:200]
+                    return False
+            if not self._tem_banco():
+                self._situacao = 'baixando o banco de vírus...'
+                r = self.atualizar_banco()
+                if not self._tem_banco():
+                    self._situacao = ('banco de vírus ainda não baixado '
+                                      '(sem internet?). Tento de novo.')
+                    return False
+            with self._preparo:
+                if not self._config.get('instalado'):
+                    self._config['instalado'] = True
+                    self._salvar_config()
+                if not os.path.exists('/etc/cron.d/rrfs-clamav'):
+                    self._configurar_cron()
+                if self._config.get('tempo_real_desligado'):
+                    self._situacao = ''
+                    return True
+                if (self._conf_atual() and self._daemon_ativo() and
+                        self._servico_ativo('rrfs-clamonacc')):
+                    self._situacao = ''
+                    return True
+                self._situacao = 'ativando a proteção em tempo real...'
+                erro = self._ligar_tempo_real()
+                self._config['protecao_tempo_real'] = not erro
+                self._salvar_config()
+                self._situacao = erro
+                return not erro or self._ram_kb() < RAM_MINIMA_KB
+        except Exception as e:
+            logger.error(f"av garantir: {e}")
+            self._situacao = str(e)[:200]
+            return False
+
+    def iniciar_automatico(self, espera=45):
+        def _laco():
+            time.sleep(espera)
+            while True:
+                ok = self.garantir()
+                time.sleep(600 if ok else 900)
+        threading.Thread(target=_laco, daemon=True,
+                         name='RRFS-AV-Auto').start()
 
     # ── caminhos extras ───────────────────────────────────
 
@@ -887,6 +1112,7 @@ ExcludePath ^{q}/
                     self._salvar_config()
                     if self._config.get('instalado'):
                         self._configurar_cron()
+                        self._recarregar_tempo_real()
                 return {'sucesso': True,
                         'mensagem': f'Adicionado: {caminho}'}
             if acao == 'remover':
@@ -895,12 +1121,28 @@ ExcludePath ^{q}/
                     self._salvar_config()
                     if self._config.get('instalado'):
                         self._configurar_cron()
+                        self._recarregar_tempo_real()
                 return {'sucesso': True,
                         'mensagem': f'Removido: {caminho}'}
             return {'sucesso': False, 'erro': 'Ação inválida'}
         except Exception as e:
             logger.error(f"av gerenciar_caminho: {e}")
             return {'sucesso': False, 'erro': str(e)}
+
+    def _recarregar_tempo_real(self):
+        """Pastas mudaram: regrava o clamd.conf e reinicia o monitor."""
+        if self._config.get('tempo_real_desligado') or not self._tem_banco():
+            return
+
+        def _fazer():
+            with self._preparo:
+                self._ajustar_apparmor_clamav()
+                self._configurar_daemon()
+                executar_comando('systemctl restart clamav-daemon',
+                                 timeout=300)
+                executar_comando('systemctl restart rrfs-clamonacc',
+                                 timeout=60)
+        threading.Thread(target=_fazer, daemon=True).start()
 
     # ── cron ──────────────────────────────────────────────
 

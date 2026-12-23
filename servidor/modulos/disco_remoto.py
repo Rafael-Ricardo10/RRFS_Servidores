@@ -13,20 +13,28 @@ from cryptography.hazmat.primitives import serialization as ser
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from modulos import disco_luks as dl
+from modulos import tpm_medido as tm
+from modulos import boot_hash as bh
 
 D = dl.CFG_DIR
 HOOK = '/etc/initramfs-tools/hooks/rrfs-remoto'
 UMASK = '/etc/initramfs-tools/conf.d/rrfs-umask'
 SLOT = 5
-ARQS = ('remoto.sh', 'rrfs-boot', 'boot.conf', 'wpa.conf', 'modulos')
+SLOTS = (5, 6)        # a chave automática alterna entre os dois a cada boot
+ARQS = ('remoto.sh', 'rrfs-boot', 'boot.conf', 'wpa.conf', 'modulos',
+        'atestar.sh', 'ak.pub', 'ak.priv', 'tpm.json',
+        'particoes', 'boot.chave')
 
 FONTE_C = r'''
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <ftw.h>
+#include <sys/stat.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -156,6 +164,110 @@ static void id_rede(unsigned char *out) {
         }
     fclose(f);
 }
+static size_t ler_bin(const char *dir, const char *nome_arq, unsigned char *b, size_t max) {
+    char p[300];
+    snprintf(p, sizeof p, "%s/%s", dir, nome_arq);
+    FILE *f = fopen(p, "rb");
+    if (!f) return 0;
+    size_t n = fread(b, 1, max, f);
+    fclose(f);
+    return n;
+}
+/* [163][efêmera][tam][quote][tam][assinatura][6 PCRs]. O TPM assina os PCRs
+   junto com a efêmera: a prova só vale para ESTE boot. */
+static size_t atestar(const char *conf, unsigned char *out) {
+    char dir[256], cmd[700], eph[65];
+    unsigned char q[512], s[200], pcr[192];
+    snprintf(dir, sizeof dir, "%s", conf);
+    char *barra = strrchr(dir, '/');
+    if (!barra) return 0;
+    *barra = 0;
+    const char *tmp = getenv("RRFS_ATT");
+    if (!tmp) tmp = "/run/rrfs-remoto";
+    sodium_bin2hex(eph, sizeof eph, eph_pk, 32);
+    /* a saída padrão deste programa é a SENHA: o script não pode usá-la */
+    snprintf(cmd, sizeof cmd, "sh %s/atestar.sh %s %s %s >/dev/null 2>&1", dir, dir, tmp, eph);
+    if (system(cmd)) return 0;
+    size_t nq = ler_bin(tmp, "q.msg", q, sizeof q), ns = ler_bin(tmp, "q.sig", s, sizeof s);
+    if (!nq || !ns || ler_bin(tmp, "q.pcr", pcr, sizeof pcr) != sizeof pcr) return 0;
+    unsigned char *o = out;
+    *o++ = 163;
+    memcpy(o, eph_pk, 32); o += 32;
+    *o++ = nq >> 8; *o++ = nq & 255; memcpy(o, q, nq); o += nq;
+    *o++ = ns >> 8; *o++ = ns & 255; memcpy(o, s, ns); o += ns;
+    memcpy(o, pcr, sizeof pcr); o += sizeof pcr;
+    return o - out;
+}
+/* resumo do /boot: o mesmo cálculo de modulos/boot_hash.py */
+static char *arqs[4096];
+static int n_arqs = 0, erro_arqs = 0;
+static size_t base_len;
+static int juntar_arq(const char *p, const struct stat *st, int tipo, struct FTW *f) {
+    if (tipo == FTW_NS || tipo == FTW_DNR) erro_arqs = 1;
+    if (tipo != FTW_F || !S_ISREG(st->st_mode)) return 0;
+    (void)f;
+    if (!strcmp(p + base_len + 1, "grub/grubenv") || !strcmp(p + base_len + 1, "rrfs.selo") ||
+        !strcmp(p + base_len + 1, "rrfs.politica"))
+        return 0;
+    if (n_arqs >= 4096) { erro_arqs = 1; return 0; }
+    arqs[n_arqs++] = strdup(p + base_len + 1);
+    return 0;
+}
+static int ordem(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+static int resumo_boot(const char *dir, unsigned char *out) {
+    static unsigned char buf[65536];
+    crypto_hash_sha256_state total, h;
+    unsigned char d[32];
+    char p[4200];
+    base_len = strlen(dir);
+    if (nftw(dir, juntar_arq, 16, FTW_PHYS) || erro_arqs || !n_arqs) return 0;
+    qsort(arqs, n_arqs, sizeof *arqs, ordem);
+    crypto_hash_sha256_init(&total);
+    for (int i = 0; i < n_arqs; i++) {
+        snprintf(p, sizeof p, "%s/%s", dir, arqs[i]);
+        FILE *f = fopen(p, "rb");
+        if (!f) return 0;
+        size_t n;
+        crypto_hash_sha256_init(&h);
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) crypto_hash_sha256_update(&h, buf, n);
+        int ruim = ferror(f);
+        fclose(f);
+        if (ruim) return 0;
+        crypto_hash_sha256_final(&h, d);
+        crypto_hash_sha256_update(&total, (unsigned char *)arqs[i], strlen(arqs[i]) + 1);
+        crypto_hash_sha256_update(&total, d, 32);
+    }
+    crypto_hash_sha256_final(&total, out);
+    return 1;
+}
+/* [u32 tam][política assinada][registro do TPM], enviado em pedaços */
+#define PEDACO 1200
+static unsigned char *bloco = NULL;
+static size_t n_bloco = 0;
+static void juntar_arquivo(const char *nome_arq, size_t max) {
+    FILE *f = fopen(nome_arq, "rb");
+    if (!f) return;
+    bloco = realloc(bloco, n_bloco + max);
+    if (bloco) n_bloco += fread(bloco + n_bloco, 1, max, f);
+    else n_bloco = 0;
+    fclose(f);
+}
+static void montar_bloco(const char *pasta_boot) {
+    const char *log = getenv("RRFS_LOG");
+    char p[4200];
+    bloco = calloc(1, 4);
+    if (!bloco) return;
+    n_bloco = 4;
+    if (pasta_boot) {
+        snprintf(p, sizeof p, "%s/rrfs.politica", pasta_boot);
+        juntar_arquivo(p, 120000);
+    }
+    size_t np = n_bloco - 4;
+    bloco[0] = np >> 24; bloco[1] = np >> 16; bloco[2] = np >> 8; bloco[3] = np;
+    juntar_arquivo(log ? log : "/sys/kernel/security/tpm0/binary_bios_measurements", 200000);
+}
 int main(int argc, char **argv) {
     char linha[512], a[128], b[128], c[128], e[128];
     unsigned char tox_sk[32], cli_tox[32], k[32];
@@ -189,6 +301,28 @@ int main(int argc, char **argv) {
     pedido[0] = 160;
     memcpy(pedido + 1, eph_pk, 32);
     chave_dh(k, l2, cli_l2);
+    /* [164][efêmera][resumo do /boot][selo][autenticação] */
+    unsigned char rboot[137] = {0};
+    int n_rboot = 0;
+    const char *pasta_boot = getenv("RRFS_BOOT");
+    rboot[0] = 164;
+    memcpy(rboot + 1, eph_pk, 32);
+    if (pasta_boot && resumo_boot(pasta_boot, rboot + 33)) {
+        char caminho[4200];
+        snprintf(caminho, sizeof caminho, "%s/rrfs.selo", pasta_boot);
+        FILE *fs = fopen(caminho, "rb");
+        if (fs) {
+            if (fread(rboot + 65, 1, 40, fs) != 40) memset(rboot + 65, 0, 40);
+            fclose(fs);
+        }
+        crypto_generichash(rboot + 105, 32, rboot + 1, 104, k, 32);
+        n_rboot = sizeof rboot;
+    }
+    unsigned char prova[1100];
+    size_t n_prova = atestar(argv[1], prova);
+    if (n_prova) montar_bloco(pasta_boot);
+    size_t total = (n_bloco + PEDACO - 1) / PEDACO, prox = 0;
+    time_t completo = 0;
 
     struct Tox_Options *o = tox_options_new(NULL);
     tox_options_set_ipv6_enabled(o, false);   /* só IPv4 */
@@ -230,8 +364,23 @@ int main(int argc, char **argv) {
             memcpy(pedido + 1, eph_pk, 32);
             id_hardware(pedido + 33); id_rede(pedido + 65);
             crypto_generichash(pedido + 97, 32, pedido + 1, 96, k, 32);
+            if (n_rboot) tox_friend_send_lossless_packet(t, amigo, rboot, n_rboot, NULL);
+            if (n_prova) tox_friend_send_lossless_packet(t, amigo, prova, n_prova, NULL);
             tox_friend_send_lossless_packet(t, amigo, pedido, sizeof pedido, NULL);
             envio = agora;
+        }
+        /* registro do boot: manda o que couber na fila; repete após 30 s */
+        if (!tox_friend_get_connection_status(t, amigo, NULL)) prox = 0;
+        else if (prox >= total && total && agora - completo > 30) prox = 0;
+        while (prox < total) {
+            unsigned char pc[37 + PEDACO];
+            size_t n = n_bloco - prox * PEDACO;
+            if (n > PEDACO) n = PEDACO;
+            pc[0] = 165; memcpy(pc + 1, eph_pk, 32);
+            pc[33] = prox >> 8; pc[34] = prox; pc[35] = total >> 8; pc[36] = total;
+            memcpy(pc + 37, bloco + prox * PEDACO, n);
+            if (!tox_friend_send_lossless_packet(t, amigo, pc, 37 + n, NULL)) break;
+            if (++prox == total) completo = agora;
         }
         tox_iterate(t, NULL);
         usleep(tox_iteration_interval(t) * 1000);
@@ -247,8 +396,34 @@ SCRIPT = r'''#!/bin/sh
 C=/etc/rrfs-luks
 senha() { exec /lib/cryptsetup/askpass "Senha LUKS (ou libere pelo cliente RRFS): "; }
 T=/run/rrfs-remoto; mkdir -p "$T"; chmod 700 "$T"
-for m in $(cat $C/modulos); do modprobe "$m" 2>/dev/null; done
+# linha do kernel alterada no menu de boot (shell, modo de recuperação...):
+# não libera à distância, só com a senha digitada no local
+if grep -qE '(^| )(init=|rdinit=|systemd\.(unit|run|debug_shell))|(^| )(break|single|emergency|rescue|1|s|S)(=| |$)' /proc/cmdline; then
+    echo "RRFS: parametros de boot alterados; desbloqueio remoto desligado" >/dev/console
+    rm -rf "$T"
+    senha </dev/console
+fi
+# sem panic=, errar a senha abriria um terminal com o TPM ainda válido
+if ! grep -qE '(^| )panic=-?[1-9]' /proc/cmdline; then
+    echo "RRFS: falta panic= na linha do kernel; desbloqueio remoto desligado" >/dev/console
+    rm -rf "$T"
+    senha </dev/console
+fi
+for m in $(cat $C/modulos) tpm_crb tpm_tis; do modprobe "$m" 2>/dev/null; done
+[ -s $C/ak.priv ] && mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
 sleep 3
+# monta o /boot somente leitura para o programa calcular o resumo
+BM=/run/rrfs-bootfs
+if [ -s $C/particoes ]; then
+    mkdir -p $BM
+    ok=1
+    while read -r uuid fs sub; do
+        n=0; while [ ! -e /dev/disk/by-uuid/$uuid ] && [ $n -lt 15 ]; do sleep 1; n=$((n+1)); done
+        op=ro; case $fs in ext3|ext4) op=ro,noload ;; esac
+        mount -t $fs -o $op /dev/disk/by-uuid/$uuid $BM/$sub 2>/dev/console || ok=0
+    done < $C/particoes
+    [ $ok = 1 ] && export RRFS_BOOT=$BM
+fi
 PIDS=""
 for i in /sys/class/net/*; do
     n=${i##*/}; [ "$n" = lo ] && continue
@@ -275,6 +450,8 @@ else
     wait $A; R="$T/s"
 fi
 kill $B $PIDS 2>/dev/null
+wait $B 2>/dev/null
+umount $BM/efi 2>/dev/null; umount $BM 2>/dev/null
 for p in "$T"/wpa.*; do [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null; done
 for i in /sys/class/net/*; do
     n=${i##*/}; [ "$n" = lo ] && continue
@@ -292,6 +469,10 @@ C=/etc/rrfs-luks
 [ -x $C/rrfs-boot ] || exit 0
 mkdir -p "$DESTDIR$C"
 cp -p $C/remoto.sh $C/boot.conf $C/wpa.conf $C/modulos "$DESTDIR$C/"
+if [ -s $C/particoes ]; then
+    cp -p $C/particoes "$DESTDIR$C/"
+    for m in ext4 vfat nls_cp437 nls_ascii nls_iso8859_1; do manual_add_modules $m; done
+fi
 copy_exec $C/rrfs-boot $C
 for m in $(cat $C/modulos); do manual_add_modules "$m"; done
 if [ -s $C/wpa.conf ]; then
@@ -299,7 +480,29 @@ if [ -s $C/wpa.conf ]; then
     mkdir -p "$DESTDIR/lib/firmware"
     cp -L /lib/firmware/regulatory.db* "$DESTDIR/lib/firmware/" 2>/dev/null
 fi
+if [ -s $C/ak.priv ]; then
+    cp -p $C/atestar.sh $C/ak.pub $C/ak.priv "$DESTDIR$C/"
+    copy_exec /usr/bin/tpm2
+    for l in /usr/lib/*/libtss2-tcti-device.so*; do copy_exec "$l"; done
+    manual_add_modules tpm_crb
+    manual_add_modules tpm_tis
+fi
 exit 0
+'''
+
+ATESTAR = r'''#!/bin/sh
+# uso: atestar.sh pasta_conf pasta_tmp efemera_hex
+set -e
+export TPM2TOOLS_TCTI="${TPM2TOOLS_TCTI:-device:/dev/tpmrm0}"
+C=$1; T=$2
+limpar() { case "$TPM2TOOLS_TCTI" in *tpmrm*) ;; *) tpm2 flushcontext -t ;; esac; }
+mkdir -p "$T"
+n=0; while [ "$TPM2TOOLS_TCTI" = device:/dev/tpmrm0 ] && [ ! -e /dev/tpmrm0 ] && [ $n -lt 15 ]; do sleep 1; n=$((n+1)); done
+limpar
+tpm2 createprimary -C o -G ecc -g sha256 -a 'fixedtpm|fixedparent|sensitivedataorigin|userwithauth|restricted|decrypt|noda' -c "$T/p.ctx"; limpar
+tpm2 load -C "$T/p.ctx" -u "$C/ak.pub" -r "$C/ak.priv" -c "$T/ak.ctx"; limpar
+tpm2 quote -c "$T/ak.ctx" -l sha256:0,2,4,7,8,9 -q "$3" -g sha256 -f plain -m "$T/q.msg" -s "$T/q.sig"; limpar
+tpm2 pcrread sha256:0,2,4,7,8,9 -o "$T/q.pcr"
 '''
 
 
@@ -418,6 +621,7 @@ def _remover(disco):
     for p in (HOOK, UMASK):
         if os.path.exists(p):
             os.remove(p)
+    bh.remover()
     disco._update_initramfs()
 
 
@@ -431,21 +635,64 @@ def _desligar(disco):
     disco._salvar()
 
 
+PANIC = '/etc/default/grub.d/rrfs-boot.cfg'
+
+
+def _exigir_panic(cmdline='/proc/cmdline'):
+    """O kernel precisa de panic=: assim uma falha REINICIA em vez de abrir
+    um terminal no initramfs."""
+    with open(cmdline) as f:
+        if re.search(r'(^| )panic=-?[1-9]', f.read()):
+            return ''
+    try:
+        os.makedirs(os.path.dirname(PANIC), exist_ok=True)
+        with open(PANIC, 'w') as f:
+            f.write('GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX panic=30"\n')
+    except OSError as e:
+        return f'não gravei {PANIC}: {e}'
+    with bh.autorizada():
+        rc, _, err = dl._run(['update-grub'], timeout=300)
+    if rc:
+        return 'update-grub falhou: ' + err[-200:]
+    return ('Preparei o GRUB (panic=30). REINICIE o servidor e clique em '
+            'Ativar de novo.')
+
+
+def _particoes():
+    """/boot e ESP separados -> linhas 'uuid tipo subpasta' para o boot."""
+    linhas = []
+    for ponto, sub in (('/boot', '.'), ('/boot/efi', 'efi')):
+        rc, out, _ = dl._run(['findmnt', '-no', 'UUID,FSTYPE', '--mountpoint',
+                              ponto])
+        p = out.split()
+        if not rc and len(p) == 2:
+            linhas.append(f'{p[0]} {p[1]} {sub}')
+        elif sub == '.':
+            return ''           # /boot dentro do disco criptografado
+    return '\n'.join(linhas) + '\n'
+
+
 def sincronizar(disco):
     """Rede salva/removida ou placa nova: atualiza o boot sozinho."""
     if not disco.cfg.get('remoto'):
         return
     with disco._lock:
         vigiar_boot(disco)
+        if not bh.confere() and not disco.cfg.get('avisou_boot'):
+            disco.cfg['avisou_boot'] = True
+            disco._salvar()
+            disco._evento('ALERTA: /boot alterado sem autorização (não foi o '
+                          'apt nem o RRFS)')
         wpa, usadas, fora = _wifi(disco.base_dir)
         mods = _modulos(wpa)
         pw, pm = os.path.join(D, 'wpa.conf'), os.path.join(D, 'modulos')
         if dl._ler(pw) == wpa and dl._ler(pm) == mods:
             return
         antes = dl._ler(pw), dl._ler(pm)
-        dl._escrever(pw, wpa)
-        dl._escrever(pm, mods)
-        ok, err = disco._update_initramfs()
+        with bh.autorizada():
+            dl._escrever(pw, wpa)
+            dl._escrever(pm, mods)
+            ok, err = disco._update_initramfs()
         if not ok:                 # volta, para tentar de novo depois
             dl._escrever(pw, antes[0])
             dl._escrever(pm, antes[1])
@@ -467,6 +714,9 @@ def ativar(disco, nos, a):
     if erro:
         return erro
     dev = det['dispositivo']
+    erro = _exigir_panic()
+    if erro:
+        return {'sucesso': False, 'erro': erro}
     with disco._lock:
         try:
             # o antigo TEM de sair: senão o servidor roubado abriria sozinho
@@ -477,15 +727,31 @@ def ativar(disco, nos, a):
                     if not ok:
                         raise RuntimeError('não removi o slot antigo: ' + err)
             os.makedirs(D, mode=0o700, exist_ok=True)
+            ak, base = '', None
+            if tm.disponivel():
+                if not shutil.which('tpm2'):
+                    rc, _, err = dl._run(
+                        ['apt-get', 'install', '-y', '-qq', 'tpm2-tools'],
+                        env=dict(os.environ, DEBIAN_FRONTEND='noninteractive'),
+                        timeout=900)
+                    if rc:
+                        raise RuntimeError('apt: ' + err[-200:])
+                # antes de regerar o initramfs!
+                base = tm.calibrar()
             wpa, usadas, fora = _wifi(disco.base_dir)
             tox_sk, l2_sk = os.urandom(32), os.urandom(32)
             conf = [f'tox_sk {tox_sk.hex()}', f'l2_sk {l2_sk.hex()}',
                     f'cli_tox {cli_tox}', f'cli_l2 {cli_l2}'] + _nos(nos)
             compilar(os.path.join(D, 'rrfs-boot'))
+            if base:
+                ak = tm.criar_chave(D)
+                tm.salvar(base, os.path.join(D, 'tpm.json'))
+                dl._escrever(os.path.join(D, 'atestar.sh'), ATESTAR, 0o700)
             dl._escrever(os.path.join(D, 'boot.conf'), '\n'.join(conf) + '\n')
             dl._escrever(os.path.join(D, 'wpa.conf'), wpa)
             dl._escrever(os.path.join(D, 'modulos'), _modulos(wpa))
             dl._escrever(os.path.join(D, 'remoto.sh'), SCRIPT, 0o700)
+            dl._escrever(os.path.join(D, 'particoes'), _particoes())
             dl._escrever(HOOK, HOOK_TXT, 0o755)
             dl._escrever(UMASK, 'UMASK=0077\n', 0o644)
             dl._escrever(dl.CRYPTTAB, dl.crypttab(
@@ -514,19 +780,38 @@ def ativar(disco, nos, a):
                 disco._kill_slot(dev, senha, SLOT)
             disco._evento(f'Falha no desbloqueio remoto: {e}')
             return {'sucesso': False, 'erro': str(e)}
+        boot_k = ''
+        if dl._ler(os.path.join(D, 'particoes')):
+            chave_selo = os.urandom(32)
+            fd = os.open(bh.CHAVE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'wb') as f:
+                f.write(chave_selo)
+            boot_k = chave_selo.hex()
+            bh.aprovar()         # o estado atual foi aprovado com a senha
+            bh.instalar_gancho()
         disco.cfg.update(remoto=True, redes_boot=usadas, redes_fora=fora)
+        disco.cfg.pop('avisou_boot', None)
         disco.cfg.pop('boot_alterado', None)
         dl._apagar_seguro(os.path.join(D, 'boot.foto'))
         vigiar_boot(disco)
         disco._salvar()
         disco._evento('Desbloqueio remoto ATIVADO')
-        msg = 'Desbloqueio remoto ativado. Redes Wi-Fi no boot: '
+        msg = ('Desbloqueio remoto ativado COM boot medido pelo TPM. ' if ak
+               else 'Desbloqueio remoto ativado SEM TPM: o cliente confere os '
+               'arquivos do /boot (pega vírus e alterações comuns; um atacante '
+               'que reescreva o programa de boot pode enganar a conferência). '
+               if boot_k else 'Desbloqueio remoto ativado SEM TPM e sem /boot '
+               'separado: adulteração do boot NÃO é detectada. ')
+        msg += 'Redes Wi-Fi no boot: '
         msg += ', '.join(usadas) or 'nenhuma (só cabo)'
         if fora:
             msg += '. NÃO entraram: ' + ', '.join(fora)
         return {'sucesso': True, 'tox_pk': _pub(tox_sk).hex(),
                 'l2_pk': _pub(l2_sk).hex(), 'mensagem': msg,
-                'hw': ident[:64], 'rede': ident[64:], 'chave': chave}
+                'hw': ident[:64], 'rede': ident[64:], 'chave': chave,
+                'ak': ak, 'pol': (tm.politica(base) if base else {}),
+                'boot': bh.aprovado(), 'boot_n': bh.numero(),
+                'boot_k': boot_k}
 
 
 def foto_boot(pasta='/boot'):
@@ -562,7 +847,7 @@ def vigiar_boot(disco, pasta='/boot'):
     if antes and antes['partida'] != partida:
         a = antes['foto']
         mudou = sorted(k for k in set(a) | set(atual) if a.get(k) != atual.get(k))
-        if mudou:
+        if mudou and not (bh.aprovado() and bh.confere()):
             disco.cfg['boot_alterado'] = mudou[:10]
             disco._salvar()
             disco._evento('ALERTA: /boot alterado com o servidor desligado: '
@@ -597,12 +882,16 @@ def renovar(disco, a):
                 return {'sucesso': True, 'tox_pk': atual,
                         'l2_pk': _pub(bytes.fromhex(sks['l2_sk'])).hex()}
             return {'sucesso': False, 'erro': 'Identidade de outro servidor.'}
+        if not bh.confere():
+            return {'sucesso': False,
+                    'erro': '/boot alterado sem autorização.'}
         tox_sk, l2_sk = os.urandom(32), os.urandom(32)
         linhas = [f'tox_sk {tox_sk.hex()}' if ln.startswith('tox_sk ') else
                   f'l2_sk {l2_sk.hex()}' if ln.startswith('l2_sk ') else ln
                   for ln in antigo.splitlines()]
-        dl._escrever(conf, '\n'.join(linhas) + '\n')
-        ok, err = disco._update_initramfs()
+        with bh.autorizada():
+            dl._escrever(conf, '\n'.join(linhas) + '\n')
+            ok, err = disco._update_initramfs()
         if not ok:
             dl._escrever(conf, antigo)
             disco._update_initramfs()
@@ -612,7 +901,89 @@ def renovar(disco, a):
         disco._evento('Identidade de boot renovada')
         vigiar_boot(disco)
         return {'sucesso': True, 'tox_pk': _pub(tox_sk).hex(),
-                'l2_pk': _pub(l2_sk).hex()}
+                'l2_pk': _pub(l2_sk).hex(), 'pol': _politica(),
+                'boot': bh.aprovado(), 'boot_n': bh.numero()}
+
+
+def _slot_da_chave(disco, a):
+    """-> (dispositivo, chave, slot que ela abre, outro slot, erro)."""
+    chave = str(a.get('chave', ''))
+    det = disco._detectar()
+    if not disco.cfg.get('remoto') or not det.get('luks'):
+        return None, '', 0, 0, 'Desbloqueio remoto inativo.'
+    dev = det['dispositivo']
+    if len(chave) == 64 and all(c in '0123456789abcdef' for c in chave):
+        ativos = disco._slots_ativos(dev)[0]
+        for n, outro in (SLOTS, SLOTS[::-1]):
+            if n in ativos and disco._testar_senha(dev, chave, n):
+                return dev, chave, n, outro, ''
+    return None, '', 0, 0, 'A chave apresentada não abre o disco.'
+
+
+def chave_trocar(disco, a):
+    """Cria a PRÓXIMA chave automática. A atual continua valendo até o
+    cliente avisar que guardou a nova: nunca há momento sem chave."""
+    with disco._lock:
+        dev, atual, slot, outro, erro = _slot_da_chave(disco, a)
+        if erro:
+            return {'sucesso': False, 'erro': erro}
+        if outro in disco._slots_ativos(dev)[0]:    # sobra de troca anterior
+            ok, err = disco._kill_slot(dev, atual, outro)
+            if not ok:
+                return {'sucesso': False, 'erro': 'LUKS: ' + err}
+        nova = os.urandom(32).hex()
+        ok, err = disco._add_slot(dev, atual, nova, outro)
+        if not ok or not disco._testar_senha(dev, nova, outro):
+            return {'sucesso': False, 'erro': 'LUKS: ' + err}
+    return {'sucesso': True, 'chave': nova}
+
+
+def chave_confirmar(disco, a):
+    """O cliente guardou a nova chave: apaga a anterior do disco."""
+    with disco._lock:
+        dev, nova, slot, outro, erro = _slot_da_chave(disco, a)
+        if erro:
+            return {'sucesso': False, 'erro': erro}
+        if outro in disco._slots_ativos(dev)[0]:
+            ok, err = disco._kill_slot(dev, nova, outro)
+            if not ok:
+                return {'sucesso': False, 'erro': 'LUKS: ' + err}
+        disco._evento('Chave automática do disco trocada')
+    return {'sucesso': True}
+
+
+def _politica():
+    base = tm.carregar(os.path.join(D, 'tpm.json'))
+    return tm.politica(base) if base else {}
+
+
+def medidas(disco, a):
+    """PCRs esperados agora (o cliente consulta de tempos em tempos)."""
+    with disco._lock:
+        if not disco.cfg.get('remoto') or vigiar_boot(disco):
+            return {'sucesso': False, 'erro': 'indisponível'}
+        if not bh.confere():
+            return {'sucesso': False, 'erro':
+                    'O /boot foi alterado sem autorização. Aba Disco: confira '
+                    'e aprove, se foi você.'}
+        return {'sucesso': True, 'pol': _politica(), 'boot': bh.aprovado(),
+                'boot_n': bh.numero()}
+
+
+def aprovar_boot(disco, a):
+    """O administrador mexeu no /boot fora do apt (ex.: senha do GRUB)."""
+    det, erro = disco._pre(str(a.get('senha', '')))
+    if erro:
+        return erro
+    with disco._lock:
+        if not bh.aprovado():
+            return {'sucesso': False, 'erro': 'Verificação do /boot inativa.'}
+        bh.aprovar()
+        disco.cfg.pop('boot_alterado', None)
+        disco.cfg.pop('avisou_boot', None)
+        disco._salvar()
+        disco._evento('/boot aprovado pelo administrador')
+    return {'sucesso': True, 'mensagem': '/boot atual aprovado.'}
 
 
 def desativar(disco, a):
@@ -622,9 +993,10 @@ def desativar(disco, a):
     with disco._lock:
         _desligar(disco)
         dev = det['dispositivo']
-        if SLOT in disco._slots_ativos(dev)[0]:
-            ok, err = disco._kill_slot(dev, str(a.get('senha', '')), SLOT)
-            if not ok:
-                return {'sucesso': False, 'erro': 'LUKS: ' + err}
+        for n in SLOTS:
+            if n in disco._slots_ativos(dev)[0]:
+                ok, err = disco._kill_slot(dev, str(a.get('senha', '')), n)
+                if not ok:
+                    return {'sucesso': False, 'erro': 'LUKS: ' + err}
         disco._evento('Desbloqueio remoto DESATIVADO')
     return {'sucesso': True, 'mensagem': 'Desbloqueio remoto desativado.'}

@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # RRFS Servidores - launcher (executa o cliente dentro do distrobox)
-APP_DIR="/home/rafael/.local/share/RRFS-Servidor"
+APP_DIR="$HOME/.local/share/RRFS-Servidor"
 CONTAINER="debian13"
 PORTA=2100
-URL="http://127.0.0.1:$PORTA/"
 
 porta_em_uso() {
     if command -v ss >/dev/null 2>&1; then
@@ -15,7 +14,11 @@ porta_em_uso() {
 
 if porta_em_uso; then
     # já está rodando: só abre o painel (exceto no autostart)
-    [ "${1:-}" = "--autostart" ] || xdg-open "$URL" >/dev/null 2>&1
+    # pede ao cliente que abra a JANELA (nunca o navegador)
+    [ "${1:-}" = "--autostart" ] || curl -fsS -m 5 -X POST \
+        -H "X-RRFS-Token: $(cat "$APP_DIR/dados_tox_cliente/token_admin")" \
+        "http://127.0.0.1:$PORTA/api/janela" >/dev/null 2>&1 || \
+        notify-send "RRFS" "Não consegui abrir a janela. Encerre pela bandeja e abra de novo." 2>/dev/null
     exit 0
 fi
 

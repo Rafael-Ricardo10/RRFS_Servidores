@@ -22,6 +22,7 @@ import os
 import sys
 import time
 import signal
+import threading
 import logging
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -66,9 +67,12 @@ from modulos.atualizacoes import Atualizacoes          # noqa: E402
 from modulos.servicos_sistema import ServicosSistema   # noqa: E402
 from modulos.arquivos import Arquivos                  # noqa: E402
 from modulos.disco_luks import DiscoLuks               # noqa: E402
+from modulos.usuarios import Usuarios                  # noqa: E402
+from modulos.energia import Energia                    # noqa: E402
 from modulos.estado import Publicador                  # noqa: E402
 from modulos.rpc import RPC, ColetorSistema            # noqa: E402
 from modulos import config_io                          # noqa: E402
+from modulos import disco_remoto                       # noqa: E402
 
 
 class Contexto:
@@ -85,6 +89,8 @@ class Contexto:
         self.servsys = ServicosSistema(BASE_DIR)
         self.arquivos = Arquivos(BASE_DIR)
         self.disco = DiscoLuks(BASE_DIR)
+        self.usuarios = Usuarios()
+        self.energia = Energia(BASE_DIR)
         self.tox.set_firewall(self.firewall)
 
     def exportar(self, categorias):
@@ -148,6 +154,8 @@ def _topicos(ctx):
         'atualizacoes': (ctx.atualizacoes.obter_status, 1800),
         'servicos_sys': (ctx.servsys.listar, 15),
         'disco':        (ctx.disco.obter_status, 60),
+        'usuarios':     (ctx.usuarios.listar, 30),
+        'energia':      (ctx.energia.obter_status, 10),
     }
 
 
@@ -178,6 +186,11 @@ def main():
     if not r.get('sucesso'):
         print(f"⚠️  Tox não iniciou: {r.get('erro', 'ver erros.log')}")
 
+    # antivírus e energia: em segundo plano (podem instalar pacotes)
+    ctx.antivirus.iniciar_automatico()
+    threading.Thread(target=ctx.energia.iniciar, daemon=True,
+                     name='Energia-ini').start()
+
     # 5) estado + RPC
     rpc = RPC(ctx)
     pub = Publicador(ctx.tox.broadcast_evento)
@@ -196,7 +209,6 @@ def main():
                 ctx.hardware.reaplicar()
             except Exception as e:
                 logger.error(f'vigia hardware: {e}')
-    import threading
     threading.Thread(target=_vigia, daemon=True, name='HW').start()
 
     def _vigia_fw():
@@ -241,6 +253,11 @@ def main():
         time.sleep(1)
 
     pub.parar()
+    try:          # foto do /boot no desligamento: atualização não é violação
+        if ctx.disco.cfg.get('remoto'):
+            disco_remoto.vigiar_boot(ctx.disco)
+    except Exception as e:
+        logger.error(f'foto do boot: {e}')
     ctx.rede.parar()
     ctx.tox.desativar()
     return 0
