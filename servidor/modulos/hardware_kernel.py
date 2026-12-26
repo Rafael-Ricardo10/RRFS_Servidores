@@ -17,6 +17,11 @@ Opções (todas desligadas por padrão):
   mouse              idem para mouses/touchpads.
   video              saídas de vídeo (HDMI/VGA/DP/eDP) são forçadas a
                      'off' no DRM e o backlight vai a 0.
+  thunderbolt        driver Thunderbolt/USB4 não carrega (porta de acesso
+                     direto à memória).
+  firewire           drivers FireWire não carregam (idem).
+  serial             sem login pela porta serial, sem shell de depuração e
+                     sem teclas SysRq.
 
 A rede NUNCA é bloqueada por este módulo.
 
@@ -47,11 +52,19 @@ UDEV = '/etc/udev/rules.d/99-rrfs-hardware.rules'
 UNIDADE = '/etc/systemd/system/rrfs-hardware.service'
 GRUB_DROPIN = '/etc/default/grub.d/rrfs-usb.cfg'
 SCRIPT = os.path.abspath(__file__)
+MODPROBE_PORTAS = '/etc/modprobe.d/rrfs-portas.conf'
+SYSRQ = '/etc/sysctl.d/99-rrfs-serial.conf'
+GETTY = '/etc/systemd/system/serial-getty@.service'
+MODULOS = {'thunderbolt': ('thunderbolt_net', 'thunderbolt'),
+           'firewire': ('firewire_net', 'firewire_sbp2', 'firewire_ohci',
+                        'firewire_core')}
 
 PADRAO = {'usb_armazenamento': False, 'usb_todos': False,
           'teclado': False, 'mouse': False, 'video': False,
+          'thunderbolt': False, 'firewire': False, 'serial': False,
           'usb_permitidos': []}
-OPCOES = ('usb_armazenamento', 'usb_todos', 'teclado', 'mouse', 'video')
+OPCOES = ('usb_armazenamento', 'usb_todos', 'teclado', 'mouse', 'video',
+          'thunderbolt', 'firewire', 'serial')
 RE_VIDPID = re.compile(r'^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$')
 
 
@@ -305,8 +318,91 @@ def _aplicar_video(ativo):
 
 
 # ══════════════════════════════════════════════════════════
+# THUNDERBOLT / FIREWIRE / SERIAL
+# ══════════════════════════════════════════════════════════
+
+def _modulos_bloqueados(cfg):
+    return [m for k, mods in MODULOS.items() if cfg.get(k) for m in mods]
+
+
+def _aplicar_portas(cfg):
+    mods = _modulos_bloqueados(cfg)
+    if mods:
+        conteudo = ('# RRFS: Thunderbolt/FireWire bloqueados\n'
+                    + ''.join(f'blacklist {m}\ninstall {m} /bin/false\n'
+                              for m in mods))
+        if _ler(MODPROBE_PORTAS) != conteudo.strip():
+            with open(MODPROBE_PORTAS, 'w') as f:
+                f.write(conteudo)
+        for m in mods:
+            if os.path.isdir(f'/sys/module/{m}'):
+                _sh(['modprobe', '-r', m])
+    elif os.path.exists(MODPROBE_PORTAS):
+        os.remove(MODPROBE_PORTAS)
+
+
+def _aplicar_serial(ativo):
+    if ativo:
+        if not os.path.islink(GETTY):
+            _sh(['systemctl', 'mask', 'serial-getty@.service',
+                 'debug-shell.service'])
+            _sh(['systemctl', 'stop', 'serial-getty@*.service',
+                 'debug-shell.service'])
+        if not os.path.exists(SYSRQ):
+            with open(SYSRQ, 'w') as f:
+                f.write('kernel.sysrq=0\n')
+        _escrever('/proc/sys/kernel/sysrq', 0)
+    elif os.path.exists(SYSRQ):      # só desfaz o que o RRFS fez
+        os.remove(SYSRQ)
+        _sh(['systemctl', 'unmask', 'serial-getty@.service',
+             'debug-shell.service'])
+        _sh(['systemctl', 'daemon-reload'])
+        _escrever('/proc/sys/kernel/sysrq', 438)      # padrão do Debian
+
+
+def thunderbolt_conectados():
+    """Aparelhos ligados à porta (o próprio controlador é 'N-0')."""
+    return [os.path.basename(d)
+            for d in glob.glob('/sys/bus/thunderbolt/devices/*')
+            if re.match(r'^\d+-[1-9a-f][0-9a-f]*$', os.path.basename(d))]
+
+
+def _rede_por_firewire():
+    return any(os.path.basename(os.path.realpath(n + '/device/driver'))
+               == 'firewire_net' or '/fw' in os.path.realpath(n + '/device')
+               for n in glob.glob('/sys/class/net/*'))
+
+
+def estado_portas():
+    dom = sorted(glob.glob('/sys/bus/thunderbolt/devices/domain*'))
+    firewire = any(_ler(d + '/class').startswith('0x0c00')
+                   for d in glob.glob('/sys/bus/pci/devices/*'))
+    seriais = [os.path.basename(p)
+               for p in sorted(glob.glob('/sys/class/tty/ttyS*'))
+               if _ler(p + '/type', '0') != '0']      # 0 = não existe
+    return {
+        'thunderbolt': bool(dom),
+        'thunderbolt_seguranca': _ler(dom[0] + '/security') if dom else '',
+        'firewire': firewire,
+        'serial': seriais,
+        'iommu': bool(glob.glob('/sys/class/iommu/*')),
+    }
+
+
+# ══════════════════════════════════════════════════════════
 # PERSISTÊNCIA (udev, systemd, grub)
 # ══════════════════════════════════════════════════════════
+
+def parametros_boot(cfg):
+    """Fecha a janela de boot, antes de o sistema iniciar."""
+    p = []
+    if cfg.get('usb_todos'):
+        p.append('usbcore.authorized_default=0')
+    mods = _modulos_bloqueados(cfg)
+    if mods:
+        p.append('module_blacklist=' + ','.join(mods))
+    return ' '.join(p)
+
 
 def _instalar_persistencia(cfg):
     py = sys.executable or '/usr/bin/python3'
@@ -350,11 +446,11 @@ def _instalar_persistencia(cfg):
     if os.path.isdir('/etc/default/grub.d') or os.path.exists(
             '/etc/default/grub'):
         os.makedirs('/etc/default/grub.d', exist_ok=True)
-        if cfg.get('usb_todos'):
+        params = parametros_boot(cfg)
+        if params:
             with open(GRUB_DROPIN, 'w') as f:
                 f.write('GRUB_CMDLINE_LINUX_DEFAULT='
-                        '"$GRUB_CMDLINE_LINUX_DEFAULT '
-                        'usbcore.authorized_default=0"\n')
+                        f'"$GRUB_CMDLINE_LINUX_DEFAULT {params}"\n')
         elif os.path.exists(GRUB_DROPIN):
             os.remove(GRUB_DROPIN)
         if shutil_which('update-grub'):
@@ -376,6 +472,8 @@ def aplicar(cfg=None):
     _aplicar_usb_todos(cfg, cfg['usb_todos'])
     _aplicar_entradas(cfg)
     _aplicar_video(cfg['video'])
+    _aplicar_portas(cfg)
+    _aplicar_serial(cfg['serial'])
     return cfg
 
 
@@ -409,12 +507,20 @@ class HardwareManager:
             'entradas': [{k: v for k, v in e.items() if k != 'caminho'}
                          for e in listar_entradas()],
             'video': listar_video(),
+            'portas': estado_portas(),
         }
 
     def definir(self, opcao, ativo):
         if opcao not in OPCOES:
             return {'sucesso': False, 'erro': 'Opção inválida'}
         cfg = _carregar_cfg()
+        if ativo and opcao == 'thunderbolt' and thunderbolt_conectados():
+            return {'sucesso': False,
+                    'erro': ('Há um aparelho Thunderbolt conectado (pode ser '
+                             'a rede). Desconecte antes de bloquear.')}
+        if ativo and opcao == 'firewire' and _rede_por_firewire():
+            return {'sucesso': False,
+                    'erro': 'A rede usa FireWire. Não é possível bloquear.'}
         cfg[opcao] = bool(ativo)
         try:
             aplicar(cfg)

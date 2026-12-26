@@ -126,7 +126,7 @@ function tPainel(){
    <div class="card"><h3>Tox</h3>${esc(tx.rede_texto||'--')}<br><span class="mu">${tx.fw_ok===false?'⚠️ regras de firewall incompletas':'regras OK'}</span></div>
    <div class="card"><h3>AppArmor / SELinux</h3>${onoff(aa.ativo)} <span class="mu">${esc(aa.motor||'')}</span><br><span class="mu">${aa.perfis_enforce??0} perfis em enforce</span></div>
    <div class="card"><h3>Antivírus</h3>${av.instalado?onoff(av.daemon_ativo,'daemon ativo','daemon parado'):'<span class="wa">não instalado</span>'}<br><span class="mu">Quarentena: ${av.quarentena_total??0}${av.scan_ativo?' · escaneando…':''}</span></div>
-   <div class="card"><h3>Proteção física</h3>${bloq?`<span class="ok">${bloq} bloqueio(s) ativo(s)</span>`:'<span class="mu">nenhum bloqueio</span>'}<br><span class="mu">${(hw.usb_todos?'USB total ':'')+(hw.usb_armazenamento?'· pen drive ':'')+(hw.teclado?'· teclado ':'')+(hw.mouse?'· mouse ':'')+(hw.video?'· vídeo':'')}</span></div>
+   <div class="card"><h3>Proteção física</h3>${bloq?`<span class="ok">${bloq} bloqueio(s) ativo(s)</span>`:'<span class="mu">nenhum bloqueio</span>'}<br><span class="mu">${(hw.usb_todos?'USB total ':'')+(hw.usb_armazenamento?'· pen drive ':'')+(hw.teclado?'· teclado ':'')+(hw.mouse?'· mouse ':'')+(hw.video?'· vídeo ':'')+(hw.thunderbolt?'· Thunderbolt ':'')+(hw.firewire?'· FireWire ':'')+(hw.serial?'· serial':'')}</span></div>
    <div class="card"><h3>Atualizações</h3>${at.pendentes??'--'} pendente(s)<br><span class="mu">Última: ${esc(at.ultima_execucao||'--')}</span></div>
   </div>`}
 
@@ -244,15 +244,24 @@ const OPC=[['usb_armazenamento','Bloquear pen drive / HD USB','Módulos usb_stor
  ['usb_todos','Bloquear TODAS as portas USB','Nenhum USB novo é autorizado (adaptadores de rede USB atuais são mantidos). Se o teclado/mouse forem USB, ficam inúteis.'],
  ['teclado','Desativar teclado (todos)','Inclui o teclado do notebook. Não afeta a senha do disco no boot.'],
  ['mouse','Desativar mouse / touchpad','Todos os dispositivos apontadores.'],
- ['video','Desativar vídeo (HDMI/VGA/DP/tela)','Saídas forçadas a "off" e luz da tela a zero.']];
+ ['video','Desativar vídeo (HDMI/VGA/DP/tela)','Saídas forçadas a "off" e luz da tela a zero.'],
+ ['thunderbolt','Bloquear Thunderbolt / USB4','Porta com acesso direto à memória. Desative também na BIOS, se houver a opção.'],
+ ['firewire','Bloquear FireWire','Porta com acesso direto à memória.'],
+ ['serial','Bloquear porta serial e SysRq','Sem login pela serial, sem shell de depuração e sem teclas mágicas do kernel.']];
 function tFisica(){
   const h=S.hardware||{},o=h.opcoes||{};
   const sw=OPC.map(([k,t,d])=>`<div class="sw"><div>${t}<small>${d}</small></div><input type="checkbox" ${o[k]?'checked':''} data-act="hw" data-k="${k}"></div>`).join('');
   const usb=(h.usb||[]).map(u=>`<tr><td>${esc(u.nome)}<div class="mu">${esc(u.fabricante)}</div></td><td>${esc(u.tipo)}</td><td class="mu">${esc(u.vidpid)}</td><td>${u.autorizado?'<span class="ok">autorizado</span>':'<span class="er">bloqueado</span>'}</td>
    <td>${(h.usb_permitidos||[]).includes(u.vidpid)?`<button data-act="usb_nao" data-v="${esc(u.vidpid)}">Remover da lista</button>`:`<button data-act="usb_sim" data-v="${esc(u.vidpid)}">Permitir sempre</button>`}</td></tr>`).join('');
   const ent=(h.entradas||[]).map(e=>`<tr><td>${esc(e.nome)}</td><td>${esc(e.tipo)}</td><td>${esc(e.via)}</td><td>${e.bloqueado?'<span class="er">bloqueado</span>':'<span class="ok">ativo</span>'}</td></tr>`).join('');
+  const p=h.portas||{};
+  const tem=(k,v,s,n)=>`<tr><td>${k}</td><td>${o[s]?'<span class="er">bloqueado</span>':v?'<span class="wa">'+n+'</span>':'<span class="mu">não detectado</span>'}</td></tr>`;
+  const portas=h.portas?tem('Thunderbolt / USB4',p.thunderbolt,'thunderbolt','presente'+(p.thunderbolt_seguranca?' (segurança: '+esc(p.thunderbolt_seguranca)+')':''))
+   +tem('FireWire',p.firewire,'firewire','presente')+tem('Porta serial',(p.serial||[]).length,'serial',esc((p.serial||[]).join(', ')))
+   +`<tr><td>IOMMU (filtro de acesso à memória)</td><td>${p.iommu?'<span class="ok">ativo</span>':'<span class="mu">inativo</span>'}</td></tr>`:'';
   const vid=(h.video||[]).map(v=>`<tr><td>${esc(v.conector)}</td><td>${v.conectado?'monitor ligado':'sem monitor / desligado'}</td></tr>`).join('');
   return `<div class="card"><h3>Bloqueios pelo kernel</h3><p class="mu">Proteja o servidor contra acesso físico (roubo, pen drive malicioso, teclado/mouse modificado). A rede nunca é bloqueada.</p>${sw}</div>
+   <div class="card"><h3>Portas de acesso direto</h3><table>${portas||'<tr><td class="mu">sem dados</td></tr>'}</table></div>
    <div class="card"><h3>USB conectados</h3><table><tr><th>Dispositivo</th><th>Tipo</th><th>vid:pid</th><th>Estado</th><th></th></tr>${usb||'<tr><td class="mu">nenhum</td></tr>'}</table></div>
    <div class="card"><h3>Teclados e mouses</h3><table><tr><th>Nome</th><th>Tipo</th><th>Via</th><th>Estado</th></tr>${ent||'<tr><td class="mu">nenhum</td></tr>'}</table></div>
    <div class="card"><h3>Saídas de vídeo</h3><table>${vid||'<tr><td class="mu">nenhuma</td></tr>'}</table></div>`}

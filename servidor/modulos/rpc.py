@@ -21,7 +21,7 @@ from modulos import disco_remoto
 
 logger = logging.getLogger('RRFS.RPC')
 
-VERSAO = '4.11'
+VERSAO = '4.12'
 
 
 # ══════════════════════════════════════════════════════════
