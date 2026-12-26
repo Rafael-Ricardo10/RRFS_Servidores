@@ -37,7 +37,9 @@ def conferir_prova(d, ak_pem):
     q, sig, pcrs = partes[0], partes[1], d[p:]
     ak = ser.load_pem_public_key(ak_pem.encode())
     ak.verify(sig, q, ec.ECDSA(hashes.SHA256()))
-    if q[:6] != b'\xffTCG\x80\x18' or len(pcrs) != 192:
+    # 6 PCRs: 32 bytes cada (SHA-256, 000b) ou 20 (SHA-1, 0004)
+    tam, alg = (20, b'\x00\x04') if len(pcrs) == 120 else (32, b'\x00\x0b')
+    if q[:6] != b'\xffTCG\x80\x18' or len(pcrs) != 6 * tam:
         raise ValueError('prova inválida')
     p = 6 + 2 + int.from_bytes(q[6:8], 'big')
     n = int.from_bytes(q[p:p + 2], 'big')
@@ -45,13 +47,14 @@ def conferir_prova(d, ak_pem):
         raise ValueError('prova de outro boot')
     p += 2 + n + 17 + 8
     mascara = sum(1 << x for x in PCRS).to_bytes(3, 'little')
-    sel = (1).to_bytes(4, 'big') + b'\x00\x0b\x03' + mascara
+    sel = (1).to_bytes(4, 'big') + alg + b'\x03' + mascara
     if q[p:p + len(sel)] != sel:
         raise ValueError('PCRs errados na prova')
     p += len(sel)
     if q[p + 2:] != hashlib.sha256(pcrs).digest():
         raise ValueError('valores não conferem com a assinatura')
-    return {str(x): pcrs[i * 32:i * 32 + 32].hex() for i, x in enumerate(PCRS)}
+    return {str(x): pcrs[i * tam:i * tam + tam].hex()
+            for i, x in enumerate(PCRS)}
 
 
 TAM = {0x4: 20, 0xB: 32, 0xC: 48, 0xD: 64, 0x12: 32}
@@ -62,22 +65,44 @@ def _sha(b):
 
 
 # iguais a servidor/modulos/tpm_medido.py
-def ler_eventos(dados):
-    """Registro TCG -> (eventos [(pcr, sha256)], localidade inicial)."""
-    pos = 32 + struct.unpack_from('<I', dados, 28)[0]   # cabeçalho antigo
+def banco_do_registro(dados):
+    """'sha256' quando o registro tem SHA-256; senão 'sha1'."""
+    if dados[32:48] == b'Spec ID Event03\0' and len(dados) >= 60:
+        for i in range(min(struct.unpack_from('<I', dados, 56)[0], 8)):
+            if (len(dados) >= 64 + 4 * i and
+                    struct.unpack_from('<H', dados, 60 + 4 * i)[0] == 0xB):
+                return 'sha256'
+    return 'sha1'
+
+
+def ler_eventos(dados, banco='sha256'):
+    """Registro TCG -> (eventos [(pcr, tipo, resumo, dado)], localidade)."""
+    novo = dados[32:48] == b'Spec ID Event03\0'
+    if not novo and banco != 'sha1':
+        raise RuntimeError('o registro do TPM não usa SHA-256')
+    quero = 0x4 if banco == 'sha1' else 0xB
+    # no formato novo pula o cabeçalho (que é um evento no formato antigo)
+    pos = 32 + struct.unpack_from('<I', dados, 28)[0] if novo else 0
     eventos, local = [], 0
-    while pos + 12 <= len(dados):
-        pcr, tipo, qtd = struct.unpack_from('<III', dados, pos)
-        pos += 12
-        if pcr == 0xFFFFFFFF:
-            break
-        sha = b''
-        for _ in range(qtd):
-            alg = struct.unpack_from('<H', dados, pos)[0]
-            pos += 2
-            if alg == 0xB:
-                sha = dados[pos:pos + 32]
-            pos += TAM[alg]
+    while pos + (12 if novo else 32) <= len(dados):
+        dig = b''
+        if novo:
+            pcr, tipo, qtd = struct.unpack_from('<III', dados, pos)
+            pos += 12
+            if pcr == 0xFFFFFFFF:
+                break
+            for _ in range(qtd):
+                alg = struct.unpack_from('<H', dados, pos)[0]
+                pos += 2
+                if alg == quero:
+                    dig = dados[pos:pos + TAM[alg]]
+                pos += TAM[alg]
+        else:
+            pcr, tipo = struct.unpack_from('<II', dados, pos)
+            if pcr == 0xFFFFFFFF:
+                break
+            dig = dados[pos + 8:pos + 28]
+            pos += 28
         tam = struct.unpack_from('<I', dados, pos)[0]
         pos += 4
         ev = dados[pos:pos + tam]
@@ -86,9 +111,9 @@ def ler_eventos(dados):
             if ev.startswith(b'StartupLocality\0') and len(ev) > 16:
                 local = ev[16]
             continue
-        if not sha:
-            raise RuntimeError('o registro do TPM não usa SHA-256')
-        eventos.append((pcr, tipo, sha.hex(), ev))
+        if not dig:
+            raise RuntimeError('o registro do TPM não usa ' + banco)
+        eventos.append((pcr, tipo, dig.hex(), ev))
     return eventos, local
 
 
@@ -102,14 +127,18 @@ def avaliar(pol, log, pcrs):
     for n, rot in nomes_pcr.items():
         if pcrs.get(n) != pol['pcr'].get(n):
             return 'mudou: ' + rot
+    banco = pol.get('alg', 'sha256')
+    if banco not in ('sha1', 'sha256'):
+        return 'política inválida'
+    H = getattr(hashlib, banco)
     try:
-        eventos = ler_eventos(log)[0]
-        v = {4: bytes(32), 8: bytes(32), 9: bytes(32)}
+        eventos = ler_eventos(log, banco)[0]
+        v = {n: bytes(H().digest_size) for n in (4, 8, 9)}
         kernel = False
         for pcr, _, dig, ev in eventos:
             if pcr not in v:
                 continue
-            v[pcr] = hashlib.sha256(v[pcr] + bytes.fromhex(dig)).digest()
+            v[pcr] = H(v[pcr] + bytes.fromhex(dig)).digest()
             if pcr == 4 and dig not in pol['p4']:
                 return 'programa de partida não aprovado'
             if pcr == 9 and dig not in pol['p9']:
@@ -122,7 +151,7 @@ def avaliar(pol, log, pcrs):
                         break
                 else:
                     return 'comando do GRUB desconhecido'
-                if _sha(corpo) != dig:
+                if H(corpo).hexdigest() != dig:
                     return 'registro do boot adulterado'
                 if pre == b'kernel_cmdline: ':
                     if dig not in pol['p8']:
@@ -134,7 +163,7 @@ def avaliar(pol, log, pcrs):
                 if '=' in nome:          # atribuição: variavel=valor
                     nome = nome.split('=')[0] + '='
                 if nome in ('linux', 'linuxefi'):
-                    if _sha(corpo[len(t[0]):].lstrip()) not in pol['p8']:
+                    if H(corpo[len(t[0]):].lstrip()).hexdigest() not in pol['p8']:
                         return 'parâmetros do kernel não aprovados'
                 elif nome not in pol['nomes']:
                     return 'comando do GRUB não aprovado: ' + nome[:30]
@@ -701,6 +730,8 @@ def registrar(app, chamar_rpc, carregar_nos, pasta, servidores,
                       if s != ativo and n.esperando()]
             tpm = bool(no and no.reg.get('ak'))
             return jsonify(verifica_boot=bool(no and no.reg.get('boot')),
+                           tpm_alg=((no.reg.get('pol') or {}).get(
+                               'alg', 'sha256') if tpm else ''),
                            tpm=tpm, boot_ruim=bool(
                                no and no.esperando() and no.boot_diferente()),
                            alerta=alerta, pendentes=pendentes, outros=outros,

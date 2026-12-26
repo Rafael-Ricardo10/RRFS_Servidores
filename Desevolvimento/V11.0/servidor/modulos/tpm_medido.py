@@ -18,7 +18,6 @@ import re
 import struct
 
 PCRS = (0, 2, 4, 7, 8, 9)
-LISTA = 'sha256:' + ','.join(map(str, PCRS))
 LOG = '/sys/kernel/security/tpm0/binary_bios_measurements'
 TAM = {0x4: 20, 0xB: 32, 0xC: 48, 0xD: 64, 0x12: 32}
 CHAVE_ATRIB = ('fixedtpm|fixedparent|sensitivedataorigin|userwithauth|'
@@ -27,8 +26,29 @@ PAI_ATRIB = ('fixedtpm|fixedparent|sensitivedataorigin|userwithauth|'
              'restricted|decrypt|noda')
 
 
+DISPOSITIVO = '/dev/tpmrm0'
+
+
+def motivo_sem_uso(log=LOG):
+    """Há TPM 2.0 mas ele não serve para medir o boot? -> explicação."""
+    if not os.path.exists(DISPOSITIVO):
+        return ''
+    try:
+        with open(log, 'rb') as f:
+            d = f.read(4096)
+    except OSError:
+        return 'o firmware não entrega o registro do boot'
+    if len(d) < 32:
+        return 'o firmware não entrega o registro do boot'
+    return ''
+
+
+def lista(banco):
+    return banco + ':' + ','.join(map(str, PCRS))
+
+
 def disponivel():
-    return os.path.exists('/dev/tpmrm0')
+    return os.path.exists(DISPOSITIVO) and not motivo_sem_uso()
 
 
 def _tpm(args):
@@ -67,31 +87,54 @@ def criar_chave(pasta, tmp='/run/rrfs-tpm'):
         return f.read()
 
 
-def ler_pcrs(tmp='/run/rrfs-tpm'):
+def ler_pcrs(tmp='/run/rrfs-tpm', banco='sha256'):
     os.makedirs(tmp, mode=0o700, exist_ok=True)
     arq = os.path.join(tmp, 'pcr.bin')
-    _tpm(['pcrread', LISTA, '-o', arq])
+    _tpm(['pcrread', lista(banco), '-o', arq])
     with open(arq, 'rb') as f:
         b = f.read()
-    return {str(n): b[i * 32:i * 32 + 32].hex() for i, n in enumerate(PCRS)}
+    t = hashlib.new(banco).digest_size
+    return {str(n): b[i * t:i * t + t].hex() for i, n in enumerate(PCRS)}
 
 
-def ler_eventos(dados):
-    """Registro TCG -> (eventos [(pcr, sha256)], localidade inicial)."""
-    pos = 32 + struct.unpack_from('<I', dados, 28)[0]   # cabeçalho antigo
+def banco_do_registro(dados):
+    """'sha256' quando o registro tem SHA-256; senão 'sha1'."""
+    if dados[32:48] == b'Spec ID Event03\0' and len(dados) >= 60:
+        for i in range(min(struct.unpack_from('<I', dados, 56)[0], 8)):
+            if (len(dados) >= 64 + 4 * i and
+                    struct.unpack_from('<H', dados, 60 + 4 * i)[0] == 0xB):
+                return 'sha256'
+    return 'sha1'
+
+
+def ler_eventos(dados, banco='sha256'):
+    """Registro TCG -> (eventos [(pcr, tipo, resumo, dado)], localidade)."""
+    novo = dados[32:48] == b'Spec ID Event03\0'
+    if not novo and banco != 'sha1':
+        raise RuntimeError('o registro do TPM não usa SHA-256')
+    quero = 0x4 if banco == 'sha1' else 0xB
+    # no formato novo pula o cabeçalho (que é um evento no formato antigo)
+    pos = 32 + struct.unpack_from('<I', dados, 28)[0] if novo else 0
     eventos, local = [], 0
-    while pos + 12 <= len(dados):
-        pcr, tipo, qtd = struct.unpack_from('<III', dados, pos)
-        pos += 12
-        if pcr == 0xFFFFFFFF:
-            break
-        sha = b''
-        for _ in range(qtd):
-            alg = struct.unpack_from('<H', dados, pos)[0]
-            pos += 2
-            if alg == 0xB:
-                sha = dados[pos:pos + 32]
-            pos += TAM[alg]
+    while pos + (12 if novo else 32) <= len(dados):
+        dig = b''
+        if novo:
+            pcr, tipo, qtd = struct.unpack_from('<III', dados, pos)
+            pos += 12
+            if pcr == 0xFFFFFFFF:
+                break
+            for _ in range(qtd):
+                alg = struct.unpack_from('<H', dados, pos)[0]
+                pos += 2
+                if alg == quero:
+                    dig = dados[pos:pos + TAM[alg]]
+                pos += TAM[alg]
+        else:
+            pcr, tipo = struct.unpack_from('<II', dados, pos)
+            if pcr == 0xFFFFFFFF:
+                break
+            dig = dados[pos + 8:pos + 28]
+            pos += 28
         tam = struct.unpack_from('<I', dados, pos)[0]
         pos += 4
         ev = dados[pos:pos + tam]
@@ -100,9 +143,9 @@ def ler_eventos(dados):
             if ev.startswith(b'StartupLocality\0') and len(ev) > 16:
                 local = ev[16]
             continue
-        if not sha:
-            raise RuntimeError('o registro do TPM não usa SHA-256')
-        eventos.append((pcr, tipo, sha.hex(), ev))
+        if not dig:
+            raise RuntimeError('o registro do TPM não usa ' + banco)
+        eventos.append((pcr, tipo, dig.hex(), ev))
     return eventos, local
 
 
@@ -120,7 +163,7 @@ def _sha(b):
     return hashlib.sha256(b).hexdigest()
 
 
-def authenticode(d):
+def authenticode(d, banco='sha256'):
     """Resumo que o firmware UEFI mede ao carregar um programa (PE)."""
     pe = struct.unpack_from('<I', d, 0x3c)[0]
     if d[:2] != b'MZ' or d[pe:pe + 4] != b'PE\0\0':
@@ -132,7 +175,7 @@ def authenticode(d):
     ck, cd = opt + 64, opt + (112 if pe32mais else 96) + 32
     cab = struct.unpack_from('<I', d, opt + 60)[0]
     cert = struct.unpack_from('<I', d, cd + 4)[0]
-    h = hashlib.sha256(d[:ck])
+    h = hashlib.new(banco, d[:ck])
     h.update(d[ck + 4:cd])
     h.update(d[cd + 8:cab])
     total = cab
@@ -150,6 +193,10 @@ def authenticode(d):
 def politica(base, pasta='/boot'):
     """O que o próximo boot pode carregar, com o /boot como está agora."""
     p4, p9, p8, nomes = set(base['fixos4']), set(), set(), {'setparams', '['}
+    banco = base.get('alg', 'sha256')
+
+    def resumo(b):
+        return hashlib.new(banco, b).hexdigest()
     cfgs = []
     for raiz, _, arqs in os.walk(pasta):
         for n in arqs:
@@ -161,10 +208,10 @@ def politica(base, pasta='/boot'):
                     d = f.read()
             except OSError:
                 continue
-            p9.add(_sha(d))
+            p9.add(resumo(d))
             if d[:2] == b'MZ':
                 try:
-                    h = authenticode(d)
+                    h = authenticode(d, banco)
                     if h:
                         p4.add(h)
                 except struct.error:
@@ -184,10 +231,10 @@ def politica(base, pasta='/boot'):
                 for linha in {' '.join(args), ' '.join(sem)}:
                     if LIVRE.search(linha):
                         continue
-                    p8.add(_sha(linha.encode()))
+                    p8.add(resumo(linha.encode()))
                     for v in (linha, 'BOOT_IMAGE=' + linha):
                         for u in (v, v + '\0'):
-                            p9.add(_sha(u.encode('utf-16le')))
+                            p9.add(resumo(u.encode('utf-16le')))
             elif t[0] in ('initrd', 'initrdefi') and len(args) > 1:
                 junto = b''
                 for a in args:
@@ -198,8 +245,8 @@ def politica(base, pasta='/boot'):
                         break
                     junto += b'\0' * (-len(junto) % 4) + d
                 else:
-                    p9.add(_sha(junto))
-    return {'pcr': base['pcr'], 'p4': sorted(p4), 'p9': sorted(p9),
+                    p9.add(resumo(junto))
+    return {'alg': banco, 'pcr': base['pcr'], 'p4': sorted(p4), 'p9': sorted(p9),
             'p8': sorted(p8), 'nomes': sorted(nomes - PERIGOSOS)}
 
 
@@ -213,14 +260,18 @@ def avaliar(pol, log, pcrs):
     for n, rot in nomes_pcr.items():
         if pcrs.get(n) != pol['pcr'].get(n):
             return 'mudou: ' + rot
+    banco = pol.get('alg', 'sha256')
+    if banco not in ('sha1', 'sha256'):
+        return 'política inválida'
+    H = getattr(hashlib, banco)
     try:
-        eventos = ler_eventos(log)[0]
-        v = {4: bytes(32), 8: bytes(32), 9: bytes(32)}
+        eventos = ler_eventos(log, banco)[0]
+        v = {n: bytes(H().digest_size) for n in (4, 8, 9)}
         kernel = False
         for pcr, _, dig, ev in eventos:
             if pcr not in v:
                 continue
-            v[pcr] = hashlib.sha256(v[pcr] + bytes.fromhex(dig)).digest()
+            v[pcr] = H(v[pcr] + bytes.fromhex(dig)).digest()
             if pcr == 4 and dig not in pol['p4']:
                 return 'programa de partida não aprovado'
             if pcr == 9 and dig not in pol['p9']:
@@ -233,7 +284,7 @@ def avaliar(pol, log, pcrs):
                         break
                 else:
                     return 'comando do GRUB desconhecido'
-                if _sha(corpo) != dig:
+                if H(corpo).hexdigest() != dig:
                     return 'registro do boot adulterado'
                 if pre == b'kernel_cmdline: ':
                     if dig not in pol['p8']:
@@ -245,7 +296,7 @@ def avaliar(pol, log, pcrs):
                 if '=' in nome:          # atribuição: variavel=valor
                     nome = nome.split('=')[0] + '='
                 if nome in ('linux', 'linuxefi'):
-                    if _sha(corpo[len(t[0]):].lstrip()) not in pol['p8']:
+                    if H(corpo[len(t[0]):].lstrip()).hexdigest() not in pol['p8']:
                         return 'parâmetros do kernel não aprovados'
                 elif nome not in pol['nomes']:
                     return 'comando do GRUB não aprovado: ' + nome[:30]
@@ -265,12 +316,13 @@ def calibrar(pasta='/boot', log=LOG, pcrs=None):
     try:
         with open(log, 'rb') as f:
             dados = f.read()
-        eventos = ler_eventos(dados)[0]
+        banco = banco_do_registro(dados)
+        eventos = ler_eventos(dados, banco)[0]
     except OSError:
         raise RuntimeError('o TPM não entregou o registro do boot (o servidor '
                            'precisa iniciar em modo UEFI)')
-    atuais = pcrs or ler_pcrs()
-    base = {'pcr': {n: atuais[n] for n in ('0', '2', '7')},
+    atuais = pcrs or ler_pcrs(banco=banco)
+    base = {'alg': banco, 'pcr': {n: atuais[n] for n in ('0', '2', '7')},
             'fixos4': sorted({d for p, t, d, _ in eventos
                               if p == 4 and t != 0x80000003})}
     motivo = avaliar(politica(base, pasta), dados, atuais)

@@ -286,7 +286,8 @@ function tEnergia(){
    <div class="card"><h3>Status</h3><table>
    ${l('Modo agora',modo+(e.motivo?' <span class="mu">('+esc(e.motivo)+')</span>':''))}
    ${l('TLP',e.instalado?esc(e.versao_tlp||'instalado')+' · '+onoff(e.tlp_ligado,'ligado','desligado'):'<span class="mu">não instalado</span>')}
-   ${l('Suspensão',e.suspensao_bloqueada?'<span class="ok">bloqueada</span>':'<span class="mu">não bloqueada</span>')}
+   ${l('Computador',e.notebook?'Notebook'+(e.tampa?' · tampa '+esc(e.tampa):''):'')}
+   ${l('Suspensão',e.suspensao_bloqueada?'<span class="ok">bloqueada'+(e.notebook?' (fechar a tampa não suspende)':'')+'</span>':'<span class="er">NÃO bloqueada</span>')}
    ${l('Processador',esc(e.cpu)+' · '+e.nucleos+' threads')}
    ${l('Uso da CPU',e.uso_cpu!=null?e.uso_cpu+'%':'')}
    ${l('Frequência',e.freq_mhz?'até ~'+e.freq_mhz+' MHz':'')}
@@ -347,7 +348,7 @@ function tDisco(){
   const card=`<div class="card"><h3>Desbloqueio remoto</h3>
    <p><b class="${DB.esperando?'wa':''}">${esc(DB.estado)}</b></p>
    ${DB.alerta?`<p><b class="wa">${esc(DB.alerta)}</b></p>`:''}
-   ${DB.ativo?(DB.tpm?'<p class="ok">🔒 Boot medido pelo TPM: adulteração é detectada.</p>':'<p class="wa">Sem TPM: os arquivos do /boot são conferidos (vírus e alterações comuns), mas quem tiver acesso físico ao servidor e conhecimento pode enganar. Neste caso é mais seguro NÃO usar liberação automática.</p>'):''}
+   ${DB.ativo?(DB.tpm?'<p class="ok">🔒 Boot medido pelo TPM'+(DB.tpm_alg==='sha1'?' em SHA-1':'')+': adulteração é detectada.</p>':'<p class="wa">Sem TPM: os arquivos do /boot são conferidos (vírus e alterações comuns), mas quem tiver acesso físico ao servidor e conhecimento pode enganar. Neste caso é mais seguro NÃO usar liberação automática.</p>'):''}
    ${DB.ativo?(DB.verifica_boot?'<p class="ok">Arquivos do /boot são conferidos antes de enviar a senha.</p>':'<p class="wa">Sem conferência do /boot: Desative e Ative de novo.</p>'):''}
    ${d.boot_ok===false?'<p class="er"><b>O /boot do servidor foi alterado sem autorização.</b> Se não foi você, não aprove e não reinicie.</p><p><button class="d" data-act="dk_aprovar">Fui eu: aprovar /boot (pede a senha do LUKS)</button></p>':''}
    ${DB.ativo&&DB.automatico?'<p class="mu">A chave automática do disco é trocada depois de cada desbloqueio.</p><p><button data-act="dk_ver">Mostrar chave atual do disco</button></p><p id="dk_chave_box" style="display:none"><input id="dk_chave" type="text" readonly style="width:100%;font-family:monospace"><button data-act="dk_copiar">Copiar</button> <button data-act="dk_esconder">Esconder</button></p>':''}

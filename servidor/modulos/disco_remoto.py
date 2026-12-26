@@ -189,13 +189,15 @@ static size_t atestar(const char *conf, unsigned char *out) {
     snprintf(cmd, sizeof cmd, "sh %s/atestar.sh %s %s %s >/dev/null 2>&1", dir, dir, tmp, eph);
     if (system(cmd)) return 0;
     size_t nq = ler_bin(tmp, "q.msg", q, sizeof q), ns = ler_bin(tmp, "q.sig", s, sizeof s);
-    if (!nq || !ns || ler_bin(tmp, "q.pcr", pcr, sizeof pcr) != sizeof pcr) return 0;
+    /* 6 PCRs: 192 bytes em SHA-256 ou 120 em SHA-1 */
+    size_t np = ler_bin(tmp, "q.pcr", pcr, sizeof pcr);
+    if (!nq || !ns || (np != 192 && np != 120)) return 0;
     unsigned char *o = out;
     *o++ = 163;
     memcpy(o, eph_pk, 32); o += 32;
     *o++ = nq >> 8; *o++ = nq & 255; memcpy(o, q, nq); o += nq;
     *o++ = ns >> 8; *o++ = ns & 255; memcpy(o, s, ns); o += ns;
-    memcpy(o, pcr, sizeof pcr); o += sizeof pcr;
+    memcpy(o, pcr, np); o += np;
     return o - out;
 }
 /* resumo do /boot: o mesmo cálculo de modulos/boot_hash.py */
@@ -746,7 +748,9 @@ def ativar(disco, nos, a):
             if base:
                 ak = tm.criar_chave(D)
                 tm.salvar(base, os.path.join(D, 'tpm.json'))
-                dl._escrever(os.path.join(D, 'atestar.sh'), ATESTAR, 0o700)
+                dl._escrever(os.path.join(D, 'atestar.sh'),
+                             ATESTAR.replace('sha256:0,2,4,7,8,9',
+                                             tm.lista(base['alg'])), 0o700)
             dl._escrever(os.path.join(D, 'boot.conf'), '\n'.join(conf) + '\n')
             dl._escrever(os.path.join(D, 'wpa.conf'), wpa)
             dl._escrever(os.path.join(D, 'modulos'), _modulos(wpa))
@@ -802,6 +806,14 @@ def ativar(disco, nos, a):
                'que reescreva o programa de boot pode enganar a conferência). '
                if boot_k else 'Desbloqueio remoto ativado SEM TPM e sem /boot '
                'separado: adulteração do boot NÃO é detectada. ')
+        if base and base['alg'] == 'sha1':
+            msg += ('Este TPM só mede em SHA-1: a proteção vale, com margem '
+                    'menor que em SHA-256. ')
+        sem = '' if ak else tm.motivo_sem_uso()
+        if sem:
+            msg = (f'ATENÇÃO, o TPM não está sendo usado: {sem}. ' + msg +
+                   'Recomendado: NÃO usar liberação automática. ')
+            disco._evento(f'TPM não usado: {sem}')
         msg += 'Redes Wi-Fi no boot: '
         msg += ', '.join(usadas) or 'nenhuma (só cabo)'
         if fora:

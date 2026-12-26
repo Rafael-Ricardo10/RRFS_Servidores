@@ -215,6 +215,7 @@ def main():
         while True:
             time.sleep(120)
             try:
+                ctx.energia.proteger_suspensao()
                 ctx.firewall.verificar_integridade()
                 if ctx.tox.obter_status().get('fw_problemas'):
                     ctx.tox.reparar_firewall()

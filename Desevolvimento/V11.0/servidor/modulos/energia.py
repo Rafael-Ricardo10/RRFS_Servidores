@@ -3,9 +3,11 @@
 """
 energia.py - economia de energia do servidor (TLP + controle por carga)
 
-Desligado por padrão. Quando o administrador ativa:
+Sempre, em qualquer computador: o servidor NUNCA suspende nem hiberna
+(inclusive ao fechar a tampa de um notebook).
+
+A economia de energia é desligada por padrão. Quando o administrador ativa:
   * instala tlp e tlp-rdw e grava /etc/tlp.d/50-rrfs.conf;
-  * NUNCA deixa suspender/hibernar;
   * não economiza na rede (cabo, Wi-Fi, controladoras) nem em disco/USB;
   * um vigia mede CPU e placa de vídeo: com trabalho, libera a alta
     potência em poucos segundos; depois de 2 min parado, volta a economizar.
@@ -30,7 +32,10 @@ logger = logging.getLogger('RRFS.Energia')
 SYS = '/sys'
 PROC = '/proc'
 TLP_CONF = '/etc/tlp.d/50-rrfs.conf'
-LOGIND_CONF = '/etc/systemd/logind.conf.d/50-rrfs-sem-suspensao.conf'
+LOGIND_CONF = '/etc/systemd/logind.conf.d/99-rrfs-sem-suspensao.conf'
+LOGIND_ANTIGO = '/etc/systemd/logind.conf.d/50-rrfs-sem-suspensao.conf'
+# tipos de gabinete (DMI): portátil, laptop, notebook, sub-notebook, 2 em 1
+GABINETE_NOTEBOOK = ('8', '9', '10', '11', '14', '30', '31', '32')
 SEM_SUSPENSAO = ('sleep.target', 'suspend.target', 'hibernate.target',
                  'hybrid-sleep.target', 'suspend-then-hibernate.target')
 APT = ('DEBIAN_FRONTEND=noninteractive apt-get '
@@ -260,13 +265,34 @@ def gerar_conf():
     return '\n'.join(linhas) + '\n'
 
 
+def tampas():
+    return glob.glob(f'{PROC}/acpi/button/lid/*/state')
+
+
+def e_notebook():
+    return (bool(tampas()) or
+            _ler(f'{SYS}/class/dmi/id/chassis_type') in GABINETE_NOTEBOOK)
+
+
 def bloquear_suspensao():
-    executar_comando('systemctl mask ' + ' '.join(SEM_SUSPENSAO), timeout=30)
+    """Pode ser chamada várias vezes: só mexe no que estiver diferente."""
+    if not suspensao_bloqueada():
+        executar_comando('systemctl mask ' + ' '.join(SEM_SUSPENSAO),
+                         timeout=30)
+    conf = ('# Gerado pelo RRFS: servidor nunca suspende\n[Login]\n'
+            'HandleLidSwitch=ignore\n'
+            'HandleLidSwitchExternalPower=ignore\n'
+            'HandleLidSwitchDocked=ignore\n'
+            'HandleSuspendKey=ignore\nHandleHibernateKey=ignore\n'
+            'IdleAction=ignore\n')
+    if _ler(LOGIND_CONF) == conf.strip():
+        return
     os.makedirs(os.path.dirname(LOGIND_CONF), exist_ok=True)
     with open(LOGIND_CONF, 'w') as f:
-        f.write('[Login]\nHandleSuspendKey=ignore\n'
-                'HandleHibernateKey=ignore\nHandleLidSwitch=ignore\n'
-                'HandleLidSwitchExternalPower=ignore\nIdleAction=ignore\n')
+        f.write(conf)
+    if os.path.exists(LOGIND_ANTIGO):
+        os.remove(LOGIND_ANTIGO)
+    # relê a configuração sem reiniciar (não derruba as sessões)
     executar_comando('systemctl kill -s HUP systemd-logind', timeout=20)
 
 
@@ -392,14 +418,20 @@ class Energia:
 
     def iniciar(self):
         """Chamado na partida do servidor."""
+        self.proteger_suspensao()
         if not self.cfg.get('ativo'):
             return
         try:
             self._gravar_conf()
-            bloquear_suspensao()
         except Exception as e:
             logger.error(f'energia iniciar: {e}')
         self._ligar_vigia()
+
+    def proteger_suspensao(self):
+        try:
+            bloquear_suspensao()
+        except Exception as e:
+            logger.error(f'bloquear suspensão: {e}')
 
     def _ligar_vigia(self):
         self._desligar_vigia()
@@ -484,4 +516,7 @@ class Energia:
             'gpus': [{'nome': g['nome'], 'uso': arred(g['uso'], 10),
                       'watts': arred(g['watts'], 5)} for g in self._gpus],
             'suspensao_bloqueada': suspensao_bloqueada(),
+            'notebook': e_notebook(),
+            'tampa': ('fechada' if any('closed' in _ler(t) for t in tampas())
+                      else 'aberta' if tampas() else ''),
         }
