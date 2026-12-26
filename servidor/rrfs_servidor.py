@@ -67,6 +67,7 @@ from modulos.atualizacoes import Atualizacoes          # noqa: E402
 from modulos.servicos_sistema import ServicosSistema   # noqa: E402
 from modulos.arquivos import Arquivos                  # noqa: E402
 from modulos.disco_luks import DiscoLuks               # noqa: E402
+from modulos.guardiao import Guarda, Elo               # noqa: E402
 from modulos.usuarios import Usuarios                  # noqa: E402
 from modulos.energia import Energia                    # noqa: E402
 from modulos.estado import Publicador                  # noqa: E402
@@ -89,6 +90,8 @@ class Contexto:
         self.servsys = ServicosSistema(BASE_DIR)
         self.arquivos = Arquivos(BASE_DIR)
         self.disco = DiscoLuks(BASE_DIR)
+        self.guarda = Guarda(BASE_DIR, self.disco, self.tox._carregar_nos)
+        self.elo = Elo(self.disco, self.tox._carregar_nos)
         self.usuarios = Usuarios()
         self.energia = Energia(BASE_DIR)
         self.tox.set_firewall(self.firewall)
@@ -190,6 +193,13 @@ def main():
     ctx.antivirus.iniciar_automatico()
     threading.Thread(target=ctx.energia.iniciar, daemon=True,
                      name='Energia-ini').start()
+
+    # rede de guardiões: proteger outros e manter os próprios em dia
+    try:
+        ctx.guarda.iniciar()
+    except Exception as e:
+        logger.error(f'guardião: {e}')
+    threading.Thread(target=ctx.elo.loop, daemon=True, name='Elo').start()
 
     # 5) estado + RPC
     rpc = RPC(ctx)

@@ -2,7 +2,11 @@
 """Cliente: recebe o pedido do boot, confere hardware e roteador e libera.
 Na liberação automática guarda uma chave própria, nunca a senha do LUKS.
 Um registro por servidor. Hardware diferente: o administrador tem 1 minuto
-para confirmar que foi ele; senão a identidade é apagada."""
+para confirmar que foi ele; senão a identidade é apagada.
+
+Guardiões: outros servidores seus podem liberar o disco quando este cliente
+não responde. O servidor usa uma cópia deste arquivo (verificador.py) para
+fazer as mesmas conferências."""
 import os
 import json
 import time
@@ -199,6 +203,7 @@ def _lib():
                 ('tox_add_tcp_relay', ctypes.c_bool,
                  [P, U8, ctypes.c_uint16, U8, P]),
                 ('tox_friend_add_norequest', ctypes.c_uint32, [P, U8, P]),
+                ('tox_friend_delete', ctypes.c_bool, [P, ctypes.c_uint32, P]),
                 ('tox_friend_send_lossless_packet', ctypes.c_bool,
                  [P, ctypes.c_uint32, U8, ctypes.c_size_t, P]),
                 ('tox_callback_friend_lossless_packet', None, [P, CB]),
@@ -631,12 +636,184 @@ def registrar(app, chamar_rpc, carregar_nos, pasta, servidores,
         gravar()
         return ''
 
+    # ── rede de guardiões ──
+    arq_rev = os.path.join(pasta, 'revogacoes.json')
+    try:
+        with open(arq_rev) as f:
+            revogar_fila = json.load(f)
+    except (OSError, ValueError):
+        revogar_fila = []
+
+    def gravar_fila():
+        with trava:
+            fd = os.open(arq_rev + '.tmp',
+                         os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                json.dump(list(revogar_fila), f)
+            os.replace(arq_rev + '.tmp', arq_rev)
+
+    def revogar(sid, gsid=None, servidor_feito=False):
+        """Tira um guardião (ou todos) do servidor sid. Se alguém estiver
+        desligado, repete até conseguir."""
+        reg = regs.get(sid) or {}
+        g = reg.get('guardioes', {})
+        for alvo in [gsid] if gsid else list(g):
+            g.pop(alvo, None)
+            with trava:
+                revogar_fila[:] = [x for x in revogar_fila
+                                   if (x['alvo'], x['g']) != (sid, alvo)]
+                revogar_fila.append({'alvo': sid, 'g': alvo,
+                                     't': servidor_feito, 'ok': False})
+        gravar_fila()
+        gravar()
+
+    def aplicar_boot(no, r):
+        """Medidas novas depois de o servidor refazer o initramfs."""
+        if not no:
+            return
+        if r.get('pol') and no.reg.get('ak'):
+            no.reg.update(pol=r['pol'], pol_n=r.get('boot_n', 0))
+        if r.get('boot') and no.reg.get('boot'):
+            no.reg.update(boot=r['boot'], boot_n=r.get('boot_n', 0))
+        gravar()
+
+    um_por_vez = threading.Lock()     # remover e adicionar não se cruzam
+
+    def processar_revogacoes():
+        with um_por_vez:
+            _revogacoes()
+
+    def _revogacoes():
+        existentes = servidores()[1]
+        for x in list(revogar_fila):
+            if not x['t']:
+                if x['alvo'] not in existentes:
+                    x['t'] = True
+                else:
+                    r = chamar_rpc('disco.guardiao_remover', {'gid': x['g']},
+                                   900, x['alvo'])
+                    if r.get('sucesso'):
+                        x['t'] = True
+                        aplicar_boot(nos_ativos.get(x['alvo']), r)
+            if not x['ok']:
+                x['ok'] = x['g'] not in existentes or bool(chamar_rpc(
+                    'guarda.remover', {'alvo': x['alvo']}, 60,
+                    x['g']).get('sucesso'))
+            with trava:
+                if x['t'] and x['ok'] and x in revogar_fila:
+                    revogar_fila.remove(x)
+            gravar_fila()
+
+    def adicionar_guardiao(sid, gsid, senha):
+        with um_por_vez:
+            return _adicionar(sid, gsid, senha)
+
+    def _adicionar(sid, gsid, senha):
+        no = nos_ativos.get(sid)
+        if not no or no.reg.get('bloqueado'):
+            return 'Ative antes o desbloqueio remoto deste servidor.'
+        if gsid == sid or gsid not in servidores()[1]:
+            return 'Escolha outro servidor.'
+        p = chamar_rpc('guarda.preparar', {'alvo': sid}, 60, gsid)
+        if not p.get('sucesso'):
+            return f"{nome(gsid)}: {p.get('erro', 'não respondeu')}"
+        r = chamar_rpc('disco.guardiao_adicionar', {
+            'gid': gsid, 'nome': nome(gsid), 'tox_pk': p['tox_pk'],
+            'l2_pk': p['l2_pk'], 'chave': no.reg.get('chave', ''),
+            'senha': senha}, 900, sid or None)
+        if not r.get('sucesso'):
+            return r.get('erro', 'O servidor não respondeu.')
+        aplicar_boot(no, r)
+        dados = {k: no.reg.get(k) for k in (
+            'hw', 'rede', 'ak', 'pol', 'pol_n', 'boot', 'boot_n', 'boot_k')
+            if no.reg.get(k)}
+        dados.update({k: r[k] for k in ('srv_tox', 'srv_l2', 'elo_tox',
+                                        'elo_l2', 'chave')})
+        a = chamar_rpc('guarda.ativar', {'alvo': sid, 'nome': nome(sid),
+                                         'reg': dados}, 120, gsid)
+        no.reg.setdefault('guardioes', {})[gsid] = {'visto': 0}
+        if not a.get('sucesso'):
+            revogar(sid, gsid)
+            return f"{nome(gsid)}: {a.get('erro', 'não respondeu')}"
+        with trava:           # adicionado: cancela a remoção antiga
+            revogar_fila[:] = [x for x in revogar_fila
+                               if (x['alvo'], x['g']) != (sid, gsid)]
+        gravar_fila()
+        no.anotar(f'guardião adicionado: {nome(gsid)}')
+        return ''
+
+    def vigiar_guardioes(consultar):
+        """Histórico e alertas dos guardiões; repassa medidas novas."""
+        for sid, no in list(nos_ativos.items()):
+            if no.reg.get('bloqueado') and no.reg.get('guardioes'):
+                revogar(sid)          # violado: ninguém mais libera
+        existentes = servidores()[1]
+        for sid, reg in list(regs.items()):
+            for gsid in list(reg.get('guardioes', {})):
+                if existentes and (sid not in existentes
+                                   or gsid not in existentes):
+                    revogar(sid, gsid)
+        processar_revogacoes()
+        if not consultar:
+            return
+        usados = {g for n in nos_ativos.values()
+                  for g in n.reg.get('guardioes', {})}
+        for gsid in usados:
+            r = chamar_rpc('guarda.estado', {}, 60, gsid)
+            if not r.get('sucesso'):
+                continue
+            for sid, no in list(nos_ativos.items()):
+                info = no.reg.get('guardioes', {}).get(gsid)
+                if info is None:
+                    continue
+                a = r['alvos'].get(sid)
+                info['perdido'] = a is None
+                if a is None:
+                    continue
+                for ev in a['eventos']:
+                    if ev['n'] <= info.get('visto', 0):
+                        continue
+                    info['visto'] = ev['n']
+                    if ev['tipo'] == 'liberou':
+                        no.reg['usado'] = True    # trocar a identidade de boot
+                    texto = f"guardião {nome(gsid)}: {ev['texto']}"
+                    no.anotar(texto)
+                    if ev['tipo'] in ('liberou', 'alerta'):
+                        avisar(f'{nome(sid)}: {texto}')
+                novo = {}
+                if no.reg.get('pol_n', 0) > a.get('pol_n', 0):
+                    novo.update(pol=no.reg.get('pol'), pol_n=no.reg['pol_n'])
+                if no.reg.get('boot_n', 0) > a.get('boot_n', 0):
+                    novo.update(boot=no.reg.get('boot'),
+                                boot_n=no.reg['boot_n'])
+                if no.reg.get('usado'):
+                    novo['usada'] = no.reg.get('srv_tox')
+                if novo:
+                    chamar_rpc('guarda.atualizar', {'alvo': sid, 'reg': novo},
+                               60, gsid)
+
+    def estado_guardioes(ativo):
+        reg = regs.get(ativo) or {}
+        meus = reg.get('guardioes', {})
+        saindo = {x['g'] for x in revogar_fila if x['alvo'] == ativo}
+        todos = servidores()[1]
+        return ([{'sid': s, 'nome': n or 'Servidor', 'guardiao': s in meus,
+                  'saindo': s in saindo,
+                  'perdido': bool(meus.get(s, {}).get('perdido'))}
+                 for s, n in todos.items() if s != ativo],
+                [nome(s) for s, r in list(regs.items())
+                 if ativo in r.get('guardioes', {})])
+
     def renovar():
         """Com o servidor de volta, troca a identidade de boot usada."""
         volta = 0
         while True:
             time.sleep(30)
             volta += 1
+            try:
+                vigiar_guardioes(volta % 2 == 0)
+            except Exception as e:
+                print('guardiões:', e)
             for sid, no in list(nos_ativos.items()):
                 if volta % 2 and not no.reg.get('usado') \
                         and not no.esperando() \
@@ -729,7 +906,9 @@ def registrar(app, chamar_rpc, carregar_nos, pasta, servidores,
             outros = [nome(s) for s, n in list(nos_ativos.items())
                       if s != ativo and n.esperando()]
             tpm = bool(no and no.reg.get('ak'))
-            return jsonify(verifica_boot=bool(no and no.reg.get('boot')),
+            guardioes, guarda_de = estado_guardioes(ativo)
+            return jsonify(guardioes=guardioes, guarda_de=guarda_de,
+                           verifica_boot=bool(no and no.reg.get('boot')),
                            tpm_alg=((no.reg.get('pol') or {}).get(
                                'alg', 'sha256') if tpm else ''),
                            tpm=tpm, boot_ruim=bool(
@@ -749,15 +928,32 @@ def registrar(app, chamar_rpc, carregar_nos, pasta, servidores,
                 return jsonify(erro='Servidor não encontrado.')
             fui_eu = d.get('fui_eu') is True
             erro = alvo.confirmar(fui_eu, senha)
+            aviso = ''
+            sid = str(d.get('sid', ''))
+            if alvo.reg.get('guardioes') and (not erro or
+                                              alvo.reg.get('bloqueado')):
+                revogar(sid)    # hardware novo ou violado: guardiões saem
+                aviso = ' Guardiões removidos' + (
+                    '; adicione de novo.' if fui_eu else '.')
             return jsonify(erro=erro, mensagem=(
                 'Senha enviada ao servidor.' if fui_eu else
-                'Servidor BLOQUEADO: identidade apagada.'))
+                'Servidor BLOQUEADO: identidade apagada.') + aviso)
         if acao == 'mostrar_chave':
             chave = no.reg.get('chave') if no else ''
             if not chave:
                 return jsonify(erro='Não há chave automática guardada. Use a '
                                     'sua senha longa do LUKS.')
             return jsonify(chave=chave)
+        if acao == 'guardiao_add':
+            erro = adicionar_guardiao(ativo, str(d.get('gsid', '')), senha)
+            return jsonify(erro=erro, mensagem='Guardião adicionado.')
+        if acao == 'guardiao_del':
+            revogar(ativo, str(d.get('gsid', '')))
+            processar_revogacoes()
+            falta = any(x['alvo'] == ativo for x in revogar_fila)
+            return jsonify(mensagem='Guardião removido.' if not falta else
+                           'Remoção pendente: termino quando os dois '
+                           'servidores estiverem ligados.')
         if acao == 'sincronizar':
             if not no:
                 return jsonify(erro='Não ativado.')
@@ -771,6 +967,7 @@ def registrar(app, chamar_rpc, carregar_nos, pasta, servidores,
             r = chamar_rpc('disco.remoto_desativar', {'senha': senha}, 900,
                            ativo or None)
             if r.get('sucesso'):
+                revogar(ativo, servidor_feito=True)
                 iniciar(ativo, None)
                 gravar()
             return jsonify(r)
@@ -783,6 +980,7 @@ def registrar(app, chamar_rpc, carregar_nos, pasta, servidores,
             'auto': bool(d.get('auto'))}, 900, ativo or None)
         if not r.get('sucesso'):
             return jsonify(erro=r.get('erro', 'Falhou'))
+        revogar(ativo, servidor_feito=True)      # o servidor já apagou
         iniciar(ativo, {
             'tox_sk': tox_sk.hex(), 'l2_sk': l2_sk.hex(),
             'srv_tox': r['tox_pk'], 'srv_l2': r['l2_pk'],

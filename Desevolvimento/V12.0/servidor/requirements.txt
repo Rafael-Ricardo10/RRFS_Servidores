@@ -1,0 +1,6 @@
+# RRFS Servidores v4.1 - Dependências Python do SERVIDOR
+paramiko>=3.4.0
+packaging>=23.0
+# 2ª camada de criptografia (X25519 + ChaCha20-Poly1305 via OpenSSL)
+cryptography>=42.0.0
+# Tox: UDP 33445-33545, TCP 33445 e UDP 33540 (farol LAN) abertos automaticamente

@@ -41,7 +41,7 @@ verificar_origem() {
              modulos/rpc.py modulos/estado.py modulos/rede_wifi.py modulos/hardware_kernel.py \
              modulos/atualizacoes.py modulos/antivirus.py modulos/selinux.py modulos/config_io.py \
              modulos/utils.py modulos/cripto_l2.py modulos/farol_lan.py modulos/arquivos.py modulos/servicos_sistema.py modulos/disco_luks.py \
-             modulos/disco_remoto.py modulos/usuarios.py modulos/tpm_medido.py modulos/boot_hash.py modulos/energia.py; do
+             modulos/disco_remoto.py modulos/usuarios.py modulos/tpm_medido.py modulos/boot_hash.py modulos/energia.py modulos/guardiao.py modulos/verificador.py; do
         if [ ! -f "${SOURCE_DIR}/${f}" ]; then erro "Arquivo ausente no pacote: ${f}"; faltando=1; fi
     done
     [ "${faltando}" -eq 0 ]

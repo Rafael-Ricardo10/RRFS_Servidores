@@ -33,6 +33,7 @@ import shlex
 import shutil
 import logging
 
+from modulos import boot_hash
 from modulos.utils import executar_comando
 
 logger = logging.getLogger('RRFS.SELinux')
@@ -492,8 +493,9 @@ class SELinuxManager:
                         novo += f'\nGRUB_CMDLINE_LINUX="{PARAM_AA}"\n'
                     with open(caminho, 'w') as f:
                         f.write(novo)
-                    executar_comando('update-grub 2>/dev/null',
-                                     timeout=60)
+                    with boot_hash.autorizada():
+                        executar_comando('update-grub 2>/dev/null',
+                                         timeout=300)
 
                 elif tipo == 'cmdline':
                     # cmdline.txt precisa ser UMA única linha
@@ -530,7 +532,8 @@ class SELinuxManager:
                 with open(caminho, 'w') as f:
                     f.write(novo)
                 if tipo == 'grub':
-                    executar_comando('update-grub 2>/dev/null',
-                                     timeout=60)
+                    with boot_hash.autorizada():
+                        executar_comando('update-grub 2>/dev/null',
+                                         timeout=300)
             except Exception as e:
                 logger.error(f"_remover_boot_apparmor {caminho}: {e}")

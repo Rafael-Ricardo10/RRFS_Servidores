@@ -355,6 +355,13 @@ class DiscoLuks:
                 logger.error(f'sincronizar redes do boot: {e}')
             time.sleep(120)
 
+    def _estado_boot(self):
+        st = boot_hash.status()
+        ruim = st == 'alterado'
+        return {'boot_ok': not ruim, 'boot_atualizando': st == 'atualizando',
+                'boot_mudou': boot_hash.mudancas()[:12] if ruim else [],
+                'boot_interrompido': ruim and boot_hash.interrompida()}
+
     def obter_status(self):
         det = self._detectar()
         return {'luks': det['luks'], 'dispositivo': det.get('dispositivo', ''),
@@ -362,7 +369,7 @@ class DiscoLuks:
                 'redes_boot': self.cfg.get('redes_boot', []),
                 'redes_fora': self.cfg.get('redes_fora', []),
                 'eventos': list(self._eventos),
-                'boot_ok': boot_hash.confere()}
+                **self._estado_boot()}
 
 
 if __name__ == '__main__':

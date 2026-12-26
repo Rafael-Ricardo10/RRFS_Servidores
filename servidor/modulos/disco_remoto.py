@@ -21,9 +21,10 @@ HOOK = '/etc/initramfs-tools/hooks/rrfs-remoto'
 UMASK = '/etc/initramfs-tools/conf.d/rrfs-umask'
 SLOT = 5
 SLOTS = (5, 6)        # a chave automática alterna entre os dois a cada boot
+SLOTS_GUARDA = range(8, 24)     # chaves dos guardiões (guardiao.py)
 ARQS = ('remoto.sh', 'rrfs-boot', 'boot.conf', 'wpa.conf', 'modulos',
         'atestar.sh', 'ak.pub', 'ak.priv', 'tpm.json',
-        'particoes', 'boot.chave')
+        'particoes', 'boot.chave', 'guardioes.json')
 
 FONTE_C = r'''
 #define _GNU_SOURCE
@@ -41,8 +42,12 @@ FONTE_C = r'''
 #include <sodium.h>
 #include <tox/tox.h>
 
-static unsigned char l2[32], cli_l2[32], eph_sk[32], eph_pk[32], pedido[129];
+static unsigned char l2[32], eph_sk[32], eph_pk[32], pedido[129];
 static int pronto = 0;
+/* quem pode liberar: o cliente (0) e até 8 servidores guardiões */
+#define MAXQ 9
+static struct { unsigned char tox[32], l2[32]; uint32_t num; size_t prox; time_t completo; } q[MAXQ];
+static int nq = 1;
 
 static void hex(const char *h, unsigned char *out) {
     if (sodium_hex2bin(out, 32, h, strlen(h), NULL, NULL, NULL)) exit(2);
@@ -58,7 +63,10 @@ static void recebido(Tox *t, uint32_t f, const uint8_t *d, size_t n, void *u) {
     unsigned long long tam = 0;
     (void)u;
     if (pronto || n != 1 + 258 + 16 || d[0] != 161) return;
-    chave_dh(k, eph_sk, cli_l2);
+    int i = 0;
+    while (i < nq && q[i].num != f) i++;
+    if (i == nq) return;
+    chave_dh(k, eph_sk, q[i].l2);
     if (crypto_aead_chacha20poly1305_ietf_decrypt(claro, &tam, NULL, d + 1, n - 1,
             eph_pk, 32, nonce, k) || tam != 258) return;
     size_t len = ((size_t)claro[0] << 8) | claro[1];
@@ -272,7 +280,7 @@ static void montar_bloco(const char *pasta_boot) {
 }
 int main(int argc, char **argv) {
     char linha[512], a[128], b[128], c[128], e[128];
-    unsigned char tox_sk[32], cli_tox[32], k[32];
+    unsigned char tox_sk[32], k[32];
     struct { char ip[64]; int udp, tcp; unsigned char pk[32]; } nos[64];
     int nn = 0, vistos = 0;
     if (argc != 2 || sodium_init() < 0) return 2;
@@ -289,8 +297,11 @@ int main(int argc, char **argv) {
         int n = sscanf(linha, "%127s %127s %127s %127s %127s", a, b, c, e, linha);
         if (n == 2 && !strcmp(a, "tox_sk")) { hex(b, tox_sk); vistos |= 1; }
         else if (n == 2 && !strcmp(a, "l2_sk")) { hex(b, l2); vistos |= 2; }
-        else if (n == 2 && !strcmp(a, "cli_tox")) { hex(b, cli_tox); vistos |= 4; }
-        else if (n == 2 && !strcmp(a, "cli_l2")) { hex(b, cli_l2); vistos |= 8; }
+        else if (n == 2 && !strcmp(a, "cli_tox")) { hex(b, q[0].tox); vistos |= 4; }
+        else if (n == 2 && !strcmp(a, "cli_l2")) { hex(b, q[0].l2); vistos |= 8; }
+        else if (n == 3 && !strcmp(a, "guard") && nq < MAXQ) {
+            hex(b, q[nq].tox); hex(c, q[nq].l2); nq++;
+        }
         else if (n == 5 && !strcmp(a, "no") && nn < 64) {
             snprintf(nos[nn].ip, 64, "%s", b);
             nos[nn].udp = atoi(c); nos[nn].tcp = atoi(e);
@@ -302,7 +313,6 @@ int main(int argc, char **argv) {
     crypto_box_keypair(eph_pk, eph_sk);
     pedido[0] = 160;
     memcpy(pedido + 1, eph_pk, 32);
-    chave_dh(k, l2, cli_l2);
     /* [164][efêmera][resumo do /boot][selo][autenticação] */
     unsigned char rboot[137] = {0};
     int n_rboot = 0;
@@ -317,14 +327,12 @@ int main(int argc, char **argv) {
             if (fread(rboot + 65, 1, 40, fs) != 40) memset(rboot + 65, 0, 40);
             fclose(fs);
         }
-        crypto_generichash(rboot + 105, 32, rboot + 1, 104, k, 32);
         n_rboot = sizeof rboot;
     }
     unsigned char prova[1100];
     size_t n_prova = atestar(argv[1], prova);
     if (n_prova) montar_bloco(pasta_boot);
-    size_t total = (n_bloco + PEDACO - 1) / PEDACO, prox = 0;
-    time_t completo = 0;
+    size_t total = (n_bloco + PEDACO - 1) / PEDACO;
 
     struct Tox_Options *o = tox_options_new(NULL);
     tox_options_set_ipv6_enabled(o, false);   /* só IPv4 */
@@ -333,7 +341,6 @@ int main(int argc, char **argv) {
     fprintf(stderr, "RRFS: %d nos Tox; aguardando a rede...\n", nn);
     while (!tem_rede()) sleep(1);
     Tox *t = NULL;
-    uint32_t amigo = 0;
     time_t boot = 0, envio = 0, aviso = 0, online = 0;
     while (!pronto) {
         time_t agora = time(NULL);
@@ -343,14 +350,22 @@ int main(int argc, char **argv) {
             t = tox_new(o, NULL);
             if (!t) { fprintf(stderr, "RRFS: falha ao iniciar o Tox\n"); sleep(5); continue; }
             tox_callback_friend_lossless_packet(t, recebido);
-            amigo = tox_friend_add_norequest(t, cli_tox, NULL);
+            for (int i = 0; i < nq; i++) {
+                q[i].num = tox_friend_add_norequest(t, q[i].tox, NULL);
+                q[i].prox = 0;
+            }
             online = agora; boot = 0;
         }
         int rede = tox_self_get_connection_status(t);
         if (rede) online = agora;
         if (agora - aviso >= 15) {
-            fprintf(stderr, "\nRRFS: rede Tox: %s | cliente: %s\n", nome(rede),
-                    tox_friend_get_connection_status(t, amigo, NULL) ? "CONECTADO" : "procurando");
+            int g = 0;
+            for (int i = 1; i < nq; i++)
+                if (tox_friend_get_connection_status(t, q[i].num, NULL)) g++;
+            fprintf(stderr, "\nRRFS: rede Tox: %s | cliente: %s", nome(rede),
+                    tox_friend_get_connection_status(t, q[0].num, NULL) ? "CONECTADO" : "procurando");
+            if (nq > 1) fprintf(stderr, " | guardioes: %d de %d", g, nq - 1);
+            fputc('\n', stderr);
             aviso = agora;
         }
         /* a rede (Wi-Fi) pode subir depois: repete o bootstrap */
@@ -365,24 +380,32 @@ int main(int argc, char **argv) {
             /* [160][efêmera][hardware][rede][autenticação] */
             memcpy(pedido + 1, eph_pk, 32);
             id_hardware(pedido + 33); id_rede(pedido + 65);
-            crypto_generichash(pedido + 97, 32, pedido + 1, 96, k, 32);
-            if (n_rboot) tox_friend_send_lossless_packet(t, amigo, rboot, n_rboot, NULL);
-            if (n_prova) tox_friend_send_lossless_packet(t, amigo, prova, n_prova, NULL);
-            tox_friend_send_lossless_packet(t, amigo, pedido, sizeof pedido, NULL);
+            for (int i = 0; i < nq; i++) {
+                chave_dh(k, l2, q[i].l2);
+                crypto_generichash(pedido + 97, 32, pedido + 1, 96, k, 32);
+                if (n_rboot) {
+                    crypto_generichash(rboot + 105, 32, rboot + 1, 104, k, 32);
+                    tox_friend_send_lossless_packet(t, q[i].num, rboot, n_rboot, NULL);
+                }
+                if (n_prova) tox_friend_send_lossless_packet(t, q[i].num, prova, n_prova, NULL);
+                tox_friend_send_lossless_packet(t, q[i].num, pedido, sizeof pedido, NULL);
+            }
             envio = agora;
         }
         /* registro do boot: manda o que couber na fila; repete após 30 s */
-        if (!tox_friend_get_connection_status(t, amigo, NULL)) prox = 0;
-        else if (prox >= total && total && agora - completo > 30) prox = 0;
-        while (prox < total) {
-            unsigned char pc[37 + PEDACO];
-            size_t n = n_bloco - prox * PEDACO;
-            if (n > PEDACO) n = PEDACO;
-            pc[0] = 165; memcpy(pc + 1, eph_pk, 32);
-            pc[33] = prox >> 8; pc[34] = prox; pc[35] = total >> 8; pc[36] = total;
-            memcpy(pc + 37, bloco + prox * PEDACO, n);
-            if (!tox_friend_send_lossless_packet(t, amigo, pc, 37 + n, NULL)) break;
-            if (++prox == total) completo = agora;
+        for (int i = 0; i < nq; i++) {
+            if (!tox_friend_get_connection_status(t, q[i].num, NULL)) q[i].prox = 0;
+            else if (q[i].prox >= total && total && agora - q[i].completo > 30) q[i].prox = 0;
+            while (q[i].prox < total) {
+                unsigned char pc[37 + PEDACO];
+                size_t p = q[i].prox, n = n_bloco - p * PEDACO;
+                if (n > PEDACO) n = PEDACO;
+                pc[0] = 165; memcpy(pc + 1, eph_pk, 32);
+                pc[33] = p >> 8; pc[34] = p; pc[35] = total >> 8; pc[36] = total;
+                memcpy(pc + 37, bloco + p * PEDACO, n);
+                if (!tox_friend_send_lossless_packet(t, q[i].num, pc, 37 + n, NULL)) break;
+                if (++q[i].prox == total) q[i].completo = agora;
+            }
         }
         tox_iterate(t, NULL);
         usleep(tox_iteration_interval(t) * 1000);
@@ -680,11 +703,12 @@ def sincronizar(disco):
         return
     with disco._lock:
         vigiar_boot(disco)
-        if not bh.confere() and not disco.cfg.get('avisou_boot'):
+        if bh.status() == 'alterado' and not disco.cfg.get('avisou_boot'):
             disco.cfg['avisou_boot'] = True
             disco._salvar()
             disco._evento('ALERTA: /boot alterado sem autorização (não foi o '
-                          'apt nem o RRFS)')
+                          'apt nem o RRFS): '
+                          + ', '.join(bh.mudancas()[:5]))
         wpa, usadas, fora = _wifi(disco.base_dir)
         mods = _modulos(wpa)
         pw, pm = os.path.join(D, 'wpa.conf'), os.path.join(D, 'modulos')
@@ -728,6 +752,12 @@ def ativar(disco, nos, a):
                     ok, err = disco._kill_slot(dev, senha, n)
                     if not ok:
                         raise RuntimeError('não removi o slot antigo: ' + err)
+            for n in SLOTS_GUARDA:      # guardiões antigos deixam de valer
+                if n in disco._slots_ativos(dev)[0]:
+                    ok, err = disco._kill_slot(dev, senha, n)
+                    if not ok:
+                        raise RuntimeError('não removi guardião antigo: ' + err)
+            dl._apagar_seguro(os.path.join(D, 'guardioes.json'))
             os.makedirs(D, mode=0o700, exist_ok=True)
             ak, base = '', None
             if tm.disponivel():
@@ -974,7 +1004,12 @@ def medidas(disco, a):
     with disco._lock:
         if not disco.cfg.get('remoto') or vigiar_boot(disco):
             return {'sucesso': False, 'erro': 'indisponível'}
-        if not bh.confere():
+        st = bh.status()
+        if st == 'atualizando':
+            return {'sucesso': False, 'erro':
+                    'O sistema está atualizando o /boot; tente em alguns '
+                    'minutos.'}
+        if st != 'ok':
             return {'sucesso': False, 'erro':
                     'O /boot foi alterado sem autorização. Aba Disco: confira '
                     'e aprove, se foi você.'}
@@ -1005,7 +1040,7 @@ def desativar(disco, a):
     with disco._lock:
         _desligar(disco)
         dev = det['dispositivo']
-        for n in SLOTS:
+        for n in SLOTS + tuple(SLOTS_GUARDA):
             if n in disco._slots_ativos(dev)[0]:
                 ok, err = disco._kill_slot(dev, str(a.get('senha', '')), n)
                 if not ok:

@@ -352,6 +352,20 @@ async function verDesbloqueio(){
   setTimeout(verDesbloqueio,2000)}
 setTimeout(verDesbloqueio,500);
 
+function cartaoGuardioes(){
+  const lista=DB.guardioes||[],meus=DB.guarda_de||[];
+  const de=meus.length?`<p class="mu">Este servidor também é guardião de: <b>${esc(meus.join(', '))}</b></p>`:'';
+  if(!DB.ativo)return de?`<div class="card"><h3>Rede de servidores (guardiões)</h3>${de}</div>`:'';
+  if(!lista.length)return '<div class="card"><h3>Rede de servidores (guardiões)</h3><p class="mu">Adicione outro servidor ao RRFS para que ele possa liberar este quando você estiver fora.</p></div>';
+  return `<div class="card"><h3>Rede de servidores (guardiões)</h3>
+   <p class="mu">Marque quem pode liberar o disco deste servidor. O guardião só age se este programa não responder em 3 minutos, faz as mesmas conferências e nunca aprova mudança: na dúvida não envia nada e avisa você. Ele recebe uma chave própria, nunca a sua senha.</p>
+   <p class="wa">Quem controlar um guardião ligado tem a chave deste disco. E se todos os servidores reiniciarem juntos, sem você, ninguém libera ninguém.</p>
+   ${DB.automatico?'':'<p class="mu">A liberação automática está desligada: para adicionar, digite a senha do LUKS acima. O guardião libera sozinho mesmo assim.</p>'}
+   ${DB.tpm?'':'<p class="wa">Este servidor está sem TPM: o guardião não consegue provar que o boot é o verdadeiro.</p>'}
+   ${lista.map(g=>`<div class="row" style="align-items:center;justify-content:space-between"><span><b>${esc(g.nome)}</b> ${g.saindo?'<span class="wa">removendo… (espera os dois ligados)</span>':g.perdido?'<span class="er">perdeu o registro: remova e adicione</span>':g.guardiao?'<span class="ok">pode liberar este servidor</span>':'<span class="mu">não é guardião</span>'}</span>
+     <span>${g.guardiao?`<button class="d" data-act="dk_gdel" data-gsid="${esc(g.sid)}">Remover</button>`:`<button class="p" data-act="dk_gadd" data-gsid="${esc(g.sid)}">Adicionar</button>`}</span></div>`).join('')}
+   ${de}</div>`}
+
 function tDisco(){
   const d=S.disco||{};
   const card=`<div class="card"><h3>Desbloqueio remoto</h3>
@@ -359,7 +373,8 @@ function tDisco(){
    ${DB.alerta?`<p><b class="wa">${esc(DB.alerta)}</b></p>`:''}
    ${DB.ativo?(DB.tpm?'<p class="ok">🔒 Boot medido pelo TPM'+(DB.tpm_alg==='sha1'?' em SHA-1':'')+': adulteração é detectada.</p>':'<p class="wa">Sem TPM: os arquivos do /boot são conferidos (vírus e alterações comuns), mas quem tiver acesso físico ao servidor e conhecimento pode enganar. Neste caso é mais seguro NÃO usar liberação automática.</p>'):''}
    ${DB.ativo?(DB.verifica_boot?'<p class="ok">Arquivos do /boot são conferidos antes de enviar a senha.</p>':'<p class="wa">Sem conferência do /boot: Desative e Ative de novo.</p>'):''}
-   ${d.boot_ok===false?'<p class="er"><b>O /boot do servidor foi alterado sem autorização.</b> Se não foi você, não aprove e não reinicie.</p><p><button class="d" data-act="dk_aprovar">Fui eu: aprovar /boot (pede a senha do LUKS)</button></p>':''}
+   ${d.boot_atualizando?'<p class="wa">O próprio sistema está atualizando o /boot. Aguarde terminar antes de reiniciar.</p>':''}
+   ${d.boot_ok===false?'<p class="er"><b>O /boot do servidor foi alterado sem autorização.</b> Se não foi você, não aprove e não reinicie.</p>'+((d.boot_mudou||[]).length?'<pre>'+esc(d.boot_mudou.join('\n'))+'</pre>':'')+(d.boot_interrompido?'<p class="wa">Uma atualização feita pelo sistema foi interrompida (queda de energia ou reinício no meio). Essa é a causa provável, mas confira.</p>':'')+'<p><button class="d" data-act="dk_aprovar">Fui eu: aprovar /boot (pede a senha do LUKS)</button></p>':''}
    ${DB.ativo&&DB.automatico?'<p class="mu">A chave automática do disco é trocada depois de cada desbloqueio.</p><p><button data-act="dk_ver">Mostrar chave atual do disco</button></p><p id="dk_chave_box" style="display:none"><input id="dk_chave" type="text" readonly style="width:100%;font-family:monospace"><button data-act="dk_copiar">Copiar</button> <button data-act="dk_esconder">Esconder</button></p>':''}
    ${DB.ativo?'<p><button data-act="dk_sinc">Verificar antes de reiniciar o servidor</button></p>':''}
    ${DB.ativo?`<p class="mu">Liberação automática: <b>${DB.automatico?'ligada':'desligada'}</b></p>`:'<p><label><input type="checkbox" id="dk_auto"> Liberar automaticamente quando hardware e roteador conferirem</label></p>'}
@@ -367,8 +382,9 @@ function tDisco(){
    ${DB.ativo?'<button class="p" data-act="dk_liberar">Liberar disco</button><button class="d" data-act="dk_desativar">Desativar</button>':'<button class="p" data-act="dk_ativar">Ativar desbloqueio pelo cliente</button>'}</div>
    <p class="mu">Só libere se você sabe por que o servidor reiniciou.</p>
    ${(DB.historico||[]).length?`<pre>${esc(DB.historico.join('\n'))}</pre>`:''}</div>`;
-  if(!d.luks)return card+`<div class="card"><p class="mu">${esc(d.motivo||'Sem dados do disco no momento.')}</p></div>`;
-  return card+`<div class="card"><h3>Estado</h3><p>Disco: <code>${esc(d.dispositivo)}</code></p>
+  const rede=cartaoGuardioes();
+  if(!d.luks)return card+rede+`<div class="card"><p class="mu">${esc(d.motivo||'Sem dados do disco no momento.')}</p></div>`;
+  return card+rede+`<div class="card"><h3>Estado</h3><p>Disco: <code>${esc(d.dispositivo)}</code></p>
    <p class="mu">Wi-Fi usado no boot: ${esc((d.redes_boot||[]).join(', ')||'nenhum')}</p>
    ${(d.redes_fora||[]).length?`<p class="wa">Redes não suportadas no boot: ${esc(d.redes_fora.join(', '))}</p>`:''}</div>
   <div class="card"><h3>Alterar senha do LUKS</h3><p class="mu">Digite a senha atual no campo “Senha do LUKS” acima.</p>
@@ -388,6 +404,16 @@ async function discoAcao(a,d){
   if(a==='dk_esconder'){campo().value='';box().style.display='none';return true}
   const senha=val('dk_senha'),nova=val('dk_nova');
   const limpar=()=>['dk_senha','dk_nova'].forEach(i=>{const e=document.getElementById(i);if(e)e.value=''});
+  if(a==='dk_gadd'||a==='dk_gdel'){
+    const add=a==='dk_gadd';
+    if(add&&!senha&&!DB.automatico){toast('Informe a senha do LUKS','e');return true}
+    if(!ask(add?'Deixar este outro servidor liberar o disco quando você não responder? Pode levar vários minutos.':'Remover este guardião?'))return true;
+    toast('Aguarde…');
+    try{const r=await (await fetch('/api/admin/desbloqueio',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({acao:add?'guardiao_add':'guardiao_del',gsid:d.gsid,senha})})).json();
+      if(r.erro)toast(r.erro,'e');else{toast(r.mensagem||'OK','s');limpar()}}
+    catch(e){toast('Cliente local não responde','e')}
+    return true}
   if(!senha){toast('Informe a senha do LUKS','e');return true}
   if(a==='dk_aprovar'){
     if(ask('Aprovar o /boot atual? Só faça isso se VOCÊ o alterou.')){const r=await rpc('disco.boot_aprovar',{senha},600);if(r.sucesso)limpar()}

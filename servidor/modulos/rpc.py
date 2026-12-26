@@ -21,7 +21,7 @@ from modulos import disco_remoto
 
 logger = logging.getLogger('RRFS.RPC')
 
-VERSAO = '4.12'
+VERSAO = '4.13'
 
 
 # ══════════════════════════════════════════════════════════
@@ -289,6 +289,14 @@ class RPC:
                 c.disco, a),
             'disco.remoto_desativar': lambda a: disco_remoto.desativar(
                 c.disco, a),
+            # ── rede de guardiões ──
+            'disco.guardiao_adicionar': lambda a: c.elo.adicionar(a),
+            'disco.guardiao_remover': lambda a: c.elo.remover(a),
+            'guarda.preparar':  lambda a: c.guarda.preparar(a),
+            'guarda.ativar':    lambda a: c.guarda.ativar(a),
+            'guarda.remover':   lambda a: c.guarda.remover(a),
+            'guarda.atualizar': lambda a: c.guarda.atualizar(a),
+            'guarda.estado':    lambda a: c.guarda.estado(a),
             # ── energia ──
             'energia.definir':   lambda a: c.energia.definir(
                 bool(g(a, 'ativo', False))),
