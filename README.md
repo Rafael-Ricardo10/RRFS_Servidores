@@ -22,8 +22,6 @@ Sistema para **gerenciar servidores Debian ou derivados** (Ubuntu, Mint, Raspber
 - 👥 Aba **Usuários**: criar, remover, trocar senha e definir permissões.
 - 🪟 O cliente abre em **janela própria**, como um aplicativo, e o painel local é protegido.
 
-> ⚠️ **Atualizando da V10.0:** faça com alguém perto do servidor, com a senha do LUKS e um backup. Desative o desbloqueio remoto, atualize o servidor e o cliente e ative de novo. Siga o [`LEIA-ME.txt`](LEIA-ME.txt).
-
 ---
 
 ## 🚀 O que o sistema faz
